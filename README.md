@@ -110,8 +110,9 @@ Set `VITE_*` variables from `.env.example` and deploy `dist/` (`bun run build`) 
 
 ---
 
-## Documentation
+## Documentation & Adoption
 
+- **[Turnkey Integration Guide (`docs/INTEGRATION.md`)](docs/INTEGRATION.md)** — step-by-step setup for Supabase, Deno Deploy, dual-stack DNS, browser SDK ([`sdk/client.ts`](sdk/client.ts)), backend receipt verifier ([`sdk/server.ts`](sdk/server.ts)), and live smoke checks (`bun run verify:live`).
 - [Formal Threat Model (`docs/THREAT_MODEL.md`)](docs/THREAT_MODEL.md)
 - [Production Security Post-Mortems (`docs/SECURITY_POSTMORTEMS.md`)](docs/SECURITY_POSTMORTEMS.md)
 

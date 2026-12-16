@@ -23,6 +23,8 @@
   },
   "include": [
     "src",
+    "sdk",
+    "scripts",
     "edge-functions/_shared",
     "edge-functions/*/handler.ts",
     "tests"
