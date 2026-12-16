@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      Strict Content Security Policy (CSP):
+      - No 'unsafe-eval' (eliminates dynamic code execution sinks)
+      - frame-ancestors 'none' is enforced via HTTP headers (see public/_headers
+        and edge-functions/_shared/http.ts), as browsers ignore frame-ancestors in <meta>.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://*.supabase.co https://*.deno.net https://*.deno.dev https://icanhazip.com https://ipv4.icanhazip.com https://v4.ident.me https://ipv6.icanhazip.com https://v6.ident.me; object-src 'none'; base-uri 'self'; form-action 'self';"
+    />
+    <title>EdgeShield — Zero-Trust Edge Anti-Abuse Architecture</title>
+    <meta
+      name="description"
+      content="Interactive reference architecture for zero-trust edge anti-abuse: dual-stack IPv4/IPv6 HMAC attestation, RFC 4941 /64 identity graph, replay protection, and fail-closed SQL quotas."
+    />
+  </head>
+  <body class="bg-[#F6F5F1] text-[#141413] antialiased selection:bg-[#D94E28]/15 selection:text-[#141413]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,8 @@
+# Supabase is used for Authentication (OAuth/JWT) and PostgreSQL RPCs ONLY.
+#
+# Edge functions live in /edge-functions and deploy to Deno Deploy (or any
+# Deno.serve runtime) where remoteAddr is directly observable. There is NO
+# platform-level verify_jwt gate; every function enforces Origin allowlists,
+# Bearer verification, stamp freshness, and fail-closed ban checks in code.
+
+project_id = "your-supabase-project-ref"

@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules
+dist
+dist-ssr
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Logs & editor files
+logs
+*.log
+*.local
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+
+# Supabase CLI temporary state
+supabase/.temp/
