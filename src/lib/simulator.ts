@@ -228,7 +228,7 @@ const PIPELINE_TEMPLATE: Array<{ id: string; label: string; layer: string }> = [
   { id: "dual_stack", label: "Dual-Stack IP Tiering", layer: "HMAC / Hint" },
   { id: "ban_wall", label: "3-Family Ban & Alt Trap", layer: "Fail-Closed" },
   { id: "vpn", label: "VPN Reputation Vault", layer: "ProxyCheck" },
-  { id: "quota", label: "Atomic SUM Quota & Receipt", layer: "SQL Lock" },
+  { id: "quota", label: "Decoupled Quota & Receipt", layer: "SQL Lock" },
 ];
 
 function buildStages(

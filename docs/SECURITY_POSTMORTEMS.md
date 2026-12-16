@@ -6,7 +6,7 @@ This document catalogs **12 real-world production vulnerability classes** discov
 
 ## 1. Composite `RECORD IS NOT NULL` Silently Disabled All Permanent Bans
 - **Root Cause:** PostgreSQL evaluates `record_var IS NOT NULL` as `TRUE` **only if every column inside the composite record is non-null**. When `is_ip_banned` selected `(id, reason, expires_at) INTO v_ban` and permanent bans carried `expires_at = NULL`, `v_ban IS NOT NULL` evaluated to `FALSE`—silently turning off every permanent IP ban. The same defect affected `is_user_banned` whenever `reason` was `NULL`.
-- **Structural Fix:** Replaced composite null checks across `is_ip_banned`, `is_account_banned`, `touch_device_sighting`, and `enforce_rate_limit_atomic` with `IF FOUND THEN` / `IF NOT FOUND THEN`, which reflects row presence regardless of nullable columns.
+- **Structural Fix:** Replaced composite null checks across `is_ip_banned`, `is_account_banned`, and `enforce_rate_limit_atomic` with `IF FOUND THEN` / `IF NOT FOUND THEN`, which reflects row presence regardless of nullable columns.
 
 ## 2. `supabase-js` Returns Errors by Value (Silent Ban-Wall Fail-Open)
 - **Root Cause:** `supabase.rpc(...)` returns `{ data, error }` rather than throwing. Guards written as `if (!banError && ban?.banned)` treated any database error or timeout as "not banned", silently opening the entire ban wall whenever the database hiccuped.

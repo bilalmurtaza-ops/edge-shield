@@ -155,7 +155,8 @@ export async function checkDeviceBanned(
 export type LinkedLookup = { column: "user_id" | "account_id"; value: string };
 
 /**
- * Fetches deduplicated linked `visitor_id`s across user_id and/or account_id lookups.
+ * Fetches deduplicated linked `visitor_id`s across user_id and/or account_id lookups,
+ * ordered deterministically newest-first by `linked_at`.
  * Fails closed (`available: false`) on any query error.
  */
 export async function fetchLinkedVisitorIds(
@@ -174,23 +175,35 @@ export async function fetchLinkedVisitorIds(
       validLookups.map((l) =>
         client
           .from("user_fingerprints")
-          .select("visitor_id")
+          .select("visitor_id, linked_at")
           .eq(l.column, l.value)
-          .not("visitor_id", "is", null),
+          .not("visitor_id", "is", null)
+          .order("linked_at", { ascending: false }),
       ),
     );
 
-    const visitorIdSet = new Set<string>();
+    const combined: Array<{ visitorId: string; linkedAt: string }> = [];
     for (const res of results) {
       if (res.error) {
         return { visitorIds: [], available: false };
       }
       const rows = Array.isArray(res.data)
-        ? (res.data as Array<{ visitor_id?: string | null }>)
+        ? (res.data as Array<{ visitor_id?: string | null; linked_at?: string | null }>)
         : [];
       for (const r of rows) {
-        if (r.visitor_id) visitorIdSet.add(r.visitor_id);
+        if (r.visitor_id) {
+          combined.push({
+            visitorId: r.visitor_id,
+            linkedAt: typeof r.linked_at === "string" ? r.linked_at : "",
+          });
+        }
       }
+    }
+
+    combined.sort((a, b) => b.linkedAt.localeCompare(a.linkedAt));
+    const visitorIdSet = new Set<string>();
+    for (const item of combined) {
+      visitorIdSet.add(item.visitorId);
     }
 
     return { visitorIds: Array.from(visitorIdSet), available: true };
@@ -327,45 +340,16 @@ export async function checkAnyLinkedDeviceSuspicious(
 
 export async function incrementLinkedDevicesRiskScore(
   client: DbClientLike,
-  accountId: string,
+  lookups: LinkedLookup | LinkedLookup[],
   delta: number,
   maxScore = 100,
 ): Promise<void> {
-  if (!accountId || delta <= 0) return;
-  const linked = await fetchLinkedVisitorIds(client, { column: "account_id", value: accountId });
+  if (delta <= 0) return;
+  const linked = await fetchLinkedVisitorIds(client, lookups);
   if (!linked.available || linked.visitorIds.length === 0) return;
   await Promise.all(
     linked.visitorIds.slice(0, 10).map((vid) => incrementDeviceRiskScore(client, vid, delta, maxScore)),
   );
-}
-
-export async function touchDeviceSighting(
-  client: DbClientLike,
-  visitorId: string,
-): Promise<{ recorded: boolean; banned: boolean; reason: string | null; available: boolean }> {
-  if (!isValidVisitorId(visitorId)) {
-    return { recorded: false, banned: false, reason: null, available: true };
-  }
-
-  try {
-    const { data, error } = await client.rpc<Record<string, unknown>>(
-      "touch_device_sighting",
-      { p_visitor_id: visitorId },
-    );
-
-    if (error || !data || typeof data !== "object") {
-      return { recorded: false, banned: false, reason: null, available: false };
-    }
-
-    return {
-      recorded: data.recorded === true,
-      banned: data.banned === true,
-      reason: typeof data.reason === "string" ? data.reason : null,
-      available: true,
-    };
-  } catch {
-    return { recorded: false, banned: false, reason: null, available: false };
-  }
 }
 
 export async function incrementDeviceRiskScore(

@@ -166,7 +166,7 @@ describe("End-to-end adversarial pipeline & 12 bug-fix regressions", () => {
     expect(poisoned).toBeUndefined();
   });
 
-  test("Regression #2: aggregate SUM IP quota blocks multi-account quota stacking on one /64", async () => {
+  test("Regression #2: decoupled daily_ip_quotas blocks multi-account quota stacking on one /64", async () => {
     const db = new MockSecurityDb(1_780_000_000_000);
     const config = makeConfig({ dailyUserLimit: 3, dailyIpLimit: 4 });
     const { action } = makeHandlers(db, config);
@@ -1122,5 +1122,262 @@ describe("Audit Remediation Regressions (F-01 through F-16)", () => {
     );
     expect(crossUid.status).toBe(403);
     expect((await crossUid.json()).error).toBe("device_banned");
+  });
+});
+
+describe("Re-Audit Hardening Regressions (N-01 through N-06)", () => {
+  test("N-01: verify-session rejects & revokes identity_mismatch without Path B re-stamping, and extractVerifiedAccountId respects identities", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig({ requiredOAuthProvider: "discord", requiredGuildId: null });
+    const { verify } = makeHandlers(db, config);
+    const nowIso = new Date(db.nowMs).toISOString();
+
+    // 1. Stamped user whose app_metadata.account_id conflicts with verified Discord identity
+    db.registerUser("tok-mismatch", {
+      id: "u-mm",
+      identities: [{ provider: "discord", provider_id: "discord_real_999" }],
+      app_metadata: {
+        verified_member: true,
+        verified_at: nowIso,
+        account_id: "stale_tampered_111",
+      },
+    });
+    const mmRes = await verify(
+      new Request("https://edge.example/verify-session", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-mismatch" },
+        body: JSON.stringify({ visitor_id: "mm_device_01" }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.120" } },
+    );
+    expect(mmRes.status).toBe(403);
+    expect((await mmRes.json()).error).toBe("identity_mismatch");
+    expect(db.getUserById("u-mm")?.app_metadata?.verified_member).toBe(false);
+    expect(db.securityEvents.some((e) => e.event_type === "identity_mismatch")).toBe(true);
+
+    // 2. Unstamped user with stale app_metadata.account_id re-authenticates: live Discord identity wins
+    db.registerUser("tok-reauth-clean", {
+      id: "u-rc",
+      identities: [{ provider: "discord", provider_id: "discord_live_777" }],
+      app_metadata: { verified_member: false, account_id: "old_google_111" },
+    });
+    const reauthRes = await verify(
+      new Request("https://edge.example/verify-session", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-reauth-clean" },
+        body: JSON.stringify({ visitor_id: "rc_device_01" }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.121" } },
+    );
+    expect(reauthRes.status).toBe(200);
+    expect(db.getUserById("u-rc")?.app_metadata?.account_id).toBe("discord_live_777");
+
+    // 3. Unstamped user missing REQUIRED_OAUTH_PROVIDER gets 403 identity_missing (ignores stale metadata)
+    db.registerUser("tok-wrong-prov", {
+      id: "u-wp",
+      identities: [{ provider: "google", provider_id: "google_only_123" }],
+      app_metadata: { verified_member: false, account_id: "stale_discord_456" },
+    });
+    const wpRes = await verify(
+      new Request("https://edge.example/verify-session", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-wrong-prov" },
+        body: JSON.stringify({ visitor_id: "wp_device_01" }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.122" } },
+    );
+    expect(wpRes.status).toBe(403);
+    expect((await wpRes.json()).error).toBe("identity_missing");
+  });
+
+  test("N-02: check-quota blocks banned linked devices (403 device_banned) and revokes stamp on identity_mismatch", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig({ requiredOAuthProvider: "discord" });
+    const { checkQuota } = makeHandlers(db, config);
+    const nowIso = new Date(db.nowMs).toISOString();
+
+    // 1. Banned linked device must block check-quota 403 device_banned
+    db.registerUser("tok-qdev", {
+      id: "u-qdev",
+      identities: [{ provider: "discord", provider_id: "acct_qdev" }],
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "acct_qdev" },
+    });
+    db.deviceFingerprints.set("qdev_banned_1", {
+      visitor_id: "qdev_banned_1",
+      risk_score: 90,
+      risk_updated_at: nowIso,
+      last_seen: nowIso,
+      created_at: nowIso,
+    });
+    db.userFingerprints.push({
+      user_id: "u-qdev",
+      account_id: "acct_qdev",
+      visitor_id: "qdev_banned_1",
+      ipv4_address: "198.51.100.130",
+      ipv6_address: null,
+      claimed_alt_ip: null,
+      linked_at: nowIso,
+    });
+    db.bannedDevices.set("qdev_banned_1", {
+      visitor_id: "qdev_banned_1",
+      reason: "Banned device check-quota parity",
+      banned_by: "admin",
+      banned_at: nowIso,
+    });
+
+    const devBanRes = await checkQuota(
+      new Request("https://edge.example/check-quota", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-qdev" },
+      }),
+      { remoteAddr: { hostname: "198.51.100.131" } },
+    );
+    expect(devBanRes.status).toBe(403);
+    expect((await devBanRes.json()).error).toBe("device_banned");
+
+    // 2. identity_mismatch revokes verified_member on check-quota
+    db.registerUser("tok-qmm", {
+      id: "u-qmm",
+      identities: [{ provider: "discord", provider_id: "discord_real_q" }],
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "wrong_acct_q" },
+    });
+    const mmRes = await checkQuota(
+      new Request("https://edge.example/check-quota", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-qmm" },
+      }),
+      { remoteAddr: { hostname: "198.51.100.132" } },
+    );
+    expect(mmRes.status).toBe(403);
+    expect((await mmRes.json()).error).toBe("membership_required");
+    expect(db.getUserById("u-qmm")?.app_metadata?.verified_member).toBe(false);
+  });
+
+  test("N-03: protected-action fails closed (503) if user_fingerprints upsert fails without consuming quota", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig();
+    const { action } = makeHandlers(db, config);
+    const nowIso = new Date(db.nowMs).toISOString();
+
+    db.registerUser("tok-upfail", {
+      id: "u-uf",
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "acct_uf" },
+    });
+    db.faultInjections.add("user_fingerprints.upsert");
+
+    const res = await action(
+      new Request("https://edge.example/protected-action", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-upfail", "user-agent": BROWSER_UA },
+        body: JSON.stringify({
+          resourceId: "r-uf",
+          timestamp: db.nowMs,
+          nonce: "upfail_nonce_12345678",
+          visitor_id: "uf_device_01",
+        }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.140" } },
+    );
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toBe("service_unavailable");
+    const today = nowIso.slice(0, 10);
+    expect(db.dailyAccountQuotas.get(`acct_uf|${today}`)).toBeUndefined();
+    expect(db.securityEvents.some((e) => e.event_type === "fingerprint_persist_failed")).toBe(true);
+  });
+
+  test("N-04: expired temporary manual IP ban is replaced cleanly by subsequent auto ban", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const targetIp = "198.51.100.150";
+
+    // Temporary 2h manual ban tied to acct_old
+    await db.rpc("ban_ip", {
+      p_ip_address: targetIp,
+      p_reason: "Expired 2h manual warning",
+      p_ban_type: "manual",
+      p_account_id: "acct_old",
+      p_duration_hours: 2,
+    });
+    expect(db.bannedIps.get(targetIp)?.ban_type).toBe("manual");
+
+    // Advance clock past 2h expiry (before daily 03:30 cleanup runs)
+    db.nowMs += 3 * 3600_000;
+
+    // Subsequent auto ban must overwrite expired manual metadata cleanly
+    await db.rpc("ban_ip", {
+      p_ip_address: targetIp,
+      p_reason: "Fresh auto quota anomaly",
+      p_ban_type: "auto",
+      p_account_id: null,
+      p_duration_hours: 24,
+    });
+
+    const row = db.bannedIps.get(targetIp)!;
+    expect(row.ban_type).toBe("auto");
+    expect(row.reason).toBe("Fresh auto quota anomaly");
+    expect(row.account_id).toBeNull();
+    expect(row.expires_at).not.toBeNull();
+  });
+
+  test("N-06: symmetric user_id+account_id penalty propagation & ban_account cascade excludes claimed_alt_ip", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig();
+    const { action } = makeHandlers(db, config);
+    const nowIso = new Date(db.nowMs).toISOString();
+
+    // Device linked under user_id with distinct account_id; replay without visitor_id bumps it
+    db.registerUser("tok-sym", {
+      id: "u-sym-current",
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "acct_sym" },
+    });
+    db.deviceFingerprints.set("sym_dev_01", {
+      visitor_id: "sym_dev_01",
+      risk_score: 0,
+      risk_updated_at: nowIso,
+      last_seen: nowIso,
+      created_at: nowIso,
+    });
+    db.userFingerprints.push({
+      user_id: "u-sym-current",
+      account_id: "acct_other_alias",
+      visitor_id: "sym_dev_01",
+      ipv4_address: "198.51.100.160",
+      ipv6_address: null,
+      claimed_alt_ip: "2001:db8:999::77",
+      linked_at: nowIso,
+    });
+
+    // Pre-consume nonce so replay triggers immediately via user_id lookup even when row account_id differs
+    db.nonces.set("acct_sym|sym_shared_nonce_1234", {
+      scopeId: "acct_sym",
+      nonce: "sym_shared_nonce_1234",
+      createdAtMs: db.nowMs,
+    });
+
+    // Replay while omitting visitor_id propagates +25 via user_id lookup even when account_id differs
+    const rep = await action(
+      new Request("https://edge.example/protected-action", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-sym", "user-agent": BROWSER_UA },
+        body: JSON.stringify({
+          resourceId: "r-sym",
+          timestamp: db.nowMs,
+          nonce: "sym_shared_nonce_1234",
+        }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.160" } },
+    );
+    expect(rep.status).toBe(409);
+    expect(db.deviceFingerprints.get("sym_dev_01")?.risk_score).toBe(25);
+
+    // ban_account cascades to observed ipv4 198.51.100.160 + sym_dev_01, ignoring claimed_alt_ip
+    await db.rpc("ban_account", {
+      p_account_id: "acct_other_alias",
+      p_reason: "Admin ban",
+      p_banned_by: "secops",
+    });
+    expect(db.bannedAccounts.has("acct_other_alias")).toBe(true);
+    expect(db.bannedIps.has("198.51.100.160")).toBe(true);
+    expect(db.bannedIps.has("2001:db8:999")).toBe(false);
+    expect(db.bannedDevices.has("sym_dev_01")).toBe(true);
   });
 });

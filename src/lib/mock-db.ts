@@ -398,7 +398,10 @@ export class MockSecurityDb implements DbClientLike {
 
         const upsertBan = (targetIp: string, targetKey: string, targetAcct: string | null) => {
           const prev = this.bannedIps.get(targetKey);
-          if (!prev) {
+          const prevActive =
+            prev !== undefined &&
+            (prev.expires_at === null || Date.parse(prev.expires_at) > this.nowMs);
+          if (!prev || !prevActive) {
             this.bannedIps.set(targetKey, {
               ip_address: targetIp,
               ip_key: targetKey,
@@ -480,38 +483,63 @@ export class MockSecurityDb implements DbClientLike {
         };
       }
 
-      case "touch_device_sighting": {
-        const visitorId = typeof args.p_visitor_id === "string" ? args.p_visitor_id : "";
-        if (!isValidVisitorId(visitorId)) {
-          return {
-            data: { recorded: false, banned: false, reason: null } as T,
-            error: null,
-          };
+      case "ban_account": {
+        const accountId = typeof args.p_account_id === "string" ? args.p_account_id : "";
+        const reason = typeof args.p_reason === "string" ? args.p_reason : "Policy violation";
+        const bannedBy = typeof args.p_banned_by === "string" ? args.p_banned_by : null;
+        if (!accountId.trim()) {
+          return { data: { success: false, error: "account_id required" } as T, error: null };
         }
 
         const nowIso = new Date(this.nowMs).toISOString();
-        const existing = this.deviceFingerprints.get(visitorId);
-        if (existing) {
-          existing.last_seen = nowIso;
-        } else {
-          this.deviceFingerprints.set(visitorId, {
-            visitor_id: visitorId,
-            risk_score: 0,
-            risk_updated_at: nowIso,
-            last_seen: nowIso,
-            created_at: nowIso,
-          });
+        this.bannedAccounts.set(accountId, {
+          account_id: accountId,
+          reason,
+          banned_by: bannedBy,
+          banned_at: nowIso,
+        });
+
+        let bannedIpsCount = 0;
+        let bannedVisitorsCount = 0;
+        const seenKeys = new Set<string>();
+        const seenVisitors = new Set<string>();
+
+        for (const uf of this.userFingerprints) {
+          if (uf.account_id !== accountId) continue;
+          for (const candidate of [uf.ipv4_address, uf.ipv6_address]) {
+            if (!candidate) continue;
+            const k = sqlIpMatchKey(candidate);
+            if (k && !seenKeys.has(k)) {
+              seenKeys.add(k);
+              this.bannedIps.set(k, {
+                ip_address: candidate,
+                ip_key: k,
+                reason,
+                ban_type: "manual",
+                account_id: accountId,
+                expires_at: null,
+              });
+              bannedIpsCount += 1;
+            }
+          }
+          if (uf.visitor_id && !seenVisitors.has(uf.visitor_id)) {
+            seenVisitors.add(uf.visitor_id);
+            this.bannedDevices.set(uf.visitor_id, {
+              visitor_id: uf.visitor_id,
+              reason,
+              banned_by: bannedBy,
+              banned_at: nowIso,
+            });
+            bannedVisitorsCount += 1;
+          }
         }
 
-        const banned = this.bannedDevices.get(visitorId);
-        if (banned) {
-          return {
-            data: { recorded: true, banned: true, reason: banned.reason } as T,
-            error: null,
-          };
-        }
         return {
-          data: { recorded: true, banned: false, reason: null } as T,
+          data: {
+            success: true,
+            banned_ips: bannedIpsCount,
+            banned_visitors: bannedVisitorsCount,
+          } as T,
           error: null,
         };
       }

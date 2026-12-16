@@ -271,7 +271,14 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
       if (visitorId) {
         await incrementDeviceRiskScore(deps.client, visitorId, 25);
       } else {
-        await incrementLinkedDevicesRiskScore(deps.client, accountId, 25);
+        await incrementLinkedDevicesRiskScore(
+          deps.client,
+          [
+            { column: "user_id", value: user.id },
+            { column: "account_id", value: accountId },
+          ],
+          25,
+        );
       }
       await logSecurityEvent(deps.client, {
         source: SOURCE,
@@ -488,7 +495,7 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
       if (visitorId) {
         await incrementDeviceRiskScore(deps.client, visitorId, 20);
       } else {
-        await incrementLinkedDevicesRiskScore(deps.client, accountId, 20);
+        await incrementLinkedDevicesRiskScore(deps.client, linkedLookups, 20);
       }
       await logSecurityEvent(deps.client, {
         source: SOURCE,
@@ -505,20 +512,32 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
       );
     }
 
-    // 11. Post-verification device & dual-stack fingerprint persistence
+    // 11. Fail-closed device & dual-stack fingerprint persistence before quota/receipt
     if (visitorId) {
-      await linkDeviceToAccount(deps.client, {
-        userId: user.id,
-        accountId,
-        visitorId,
-        ipv4Address: dualStack.ipv4Address,
-        ipv6Address: dualStack.ipv6Address,
-        claimedAltIp: dualStack.claimedAltIp,
-        nowIso: new Date(nowMs).toISOString(),
-      }).catch(() => {});
+      try {
+        await linkDeviceToAccount(deps.client, {
+          userId: user.id,
+          accountId,
+          visitorId,
+          ipv4Address: dualStack.ipv4Address,
+          ipv6Address: dualStack.ipv6Address,
+          claimedAltIp: dualStack.claimedAltIp,
+          nowIso: new Date(nowMs).toISOString(),
+        });
+      } catch {
+        await logSecurityEvent(deps.client, {
+          source: SOURCE,
+          eventType: "fingerprint_persist_failed",
+          severity: "warn",
+          ip: clientIp,
+          visitorId,
+          accountId,
+        });
+        return jsonResponse({ success: false, error: "service_unavailable" }, 503, corsHeaders);
+      }
     }
 
-    // 12. Atomic daily quota consumption (sorted 64-bit locks + SUM IP aggregation)
+    // 12. Atomic daily quota consumption (sorted 64-bit locks + decoupled account/IP counters)
     const { data: quotaData, error: quotaError } = await deps.client.rpc<Record<string, unknown>>(
       "consume_daily_quota_atomic",
       {

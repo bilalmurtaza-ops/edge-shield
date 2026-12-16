@@ -36,7 +36,10 @@ export function isValidIpv4(ip: string): boolean {
  */
 export function expandIpv6(input: string): string[] | null {
   const zoneAt = input.indexOf("%");
-  if (zoneAt !== -1 && zoneAt === input.length - 1) return null;
+  if (zoneAt !== -1) {
+    const zone = input.slice(zoneAt + 1);
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(zone)) return null;
+  }
   let addr = zoneAt === -1 ? input : input.slice(0, zoneAt);
 
   if (addr.length < 2 || addr.length > 45) return null;
@@ -88,6 +91,8 @@ export function normalizeIp(ip: string): string {
   if (isValidIpv4(trimmed)) return trimmed;
 
   if (trimmed.includes(":")) {
+    const zoneAt = trimmed.indexOf("%");
+    const baseIp = zoneAt === -1 ? trimmed : trimmed.slice(0, zoneAt);
     const groups = expandIpv6(trimmed);
     if (
       groups &&
@@ -102,6 +107,7 @@ export function normalizeIp(ip: string): string {
       const lo = parseInt(groups[7], 16);
       return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
     }
+    return baseIp;
   }
 
   return trimmed;
@@ -138,6 +144,8 @@ function isPublicIpv4(ip: string): boolean {
  */
 export function isValidPublicIp(ip: string | null | undefined): boolean {
   if (!ip || typeof ip !== "string") return false;
+  // RFC 4007 interface zone indices (%eth0) are strictly link-local/host-scoped.
+  if (ip.includes("%")) return false;
   const normalized = normalizeIp(ip);
   if (!normalized || normalized.length > 45) return false;
 

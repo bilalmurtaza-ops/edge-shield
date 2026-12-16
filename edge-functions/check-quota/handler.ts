@@ -1,5 +1,6 @@
 import {
   escapeWebhookInline,
+  getStampedAccountId,
   sendSecurityAlert,
   validateStampFreshness,
 } from "../_shared/auth.ts";
@@ -17,6 +18,7 @@ import {
 } from "../_shared/ip.ts";
 import {
   checkAccountBanned,
+  checkAnyLinkedDeviceBanned,
   checkIpBanned,
   logSecurityEvent,
   rateLimitSafe,
@@ -96,14 +98,33 @@ export function createCheckQuotaHandler(deps: CheckQuotaDeps) {
       return jsonResponse({ success: false, error: "unauthorized" }, 401, corsHeaders);
     }
 
+    const nowMs = nowFn();
     // Enforce verified stamp + stamp expiry on every downstream endpoint
     const stamp = validateStampFreshness(
       userData.user,
       deps.config.stampMaxAgeDays,
-      nowFn(),
+      nowMs,
       deps.config.requiredOAuthProvider,
     );
     if (!stamp.valid || !stamp.accountId) {
+      if (stamp.reason === "identity_mismatch") {
+        await deps.client.auth.admin
+          .updateUserById(userData.user.id, {
+            app_metadata: {
+              ...(userData.user.app_metadata ?? {}),
+              verified_member: false,
+              membership_revoked_at: new Date(nowMs).toISOString(),
+            },
+          })
+          .catch(() => {});
+        await logSecurityEvent(deps.client, {
+          source: SOURCE,
+          eventType: "identity_mismatch",
+          ip: clientIp,
+          accountId: getStampedAccountId(userData.user),
+          reason: "Stamped account_id does not match verified OAuth identities",
+        });
+      }
       return jsonResponse(
         {
           success: false,
@@ -132,16 +153,20 @@ export function createCheckQuotaHandler(deps: CheckQuotaDeps) {
     const siblingIp = await resolveStoredSiblingIp(deps.client, accountId, clientIp);
     const { ipv4, ipv6 } = splitDualStackIps(clientIp, siblingIp);
 
-    // Fail-closed ban screening before quota reads or anomaly auto-ban writes
-    // so permanently banned accounts/IPs cannot reach ban_ip().
+    // Fail-closed 3-family ban screening before quota reads or anomaly auto-ban writes
+    // so permanently banned accounts, IPs, or devices cannot reach ban_ip().
     const ipsToScreen = Array.from(
       new Set([clientIp, ...(siblingIp ? [siblingIp] : [])]),
     );
-    const [acctBan, ipBans] = await Promise.all([
+    const [acctBan, ipBans, devBan] = await Promise.all([
       checkAccountBanned(deps.client, accountId),
       Promise.all(ipsToScreen.map((ip) => checkIpBanned(deps.client!, ip))),
+      checkAnyLinkedDeviceBanned(deps.client, [
+        { column: "user_id", value: userData.user.id },
+        { column: "account_id", value: accountId },
+      ]),
     ]);
-    if (!acctBan.available || ipBans.some((b) => !b.available)) {
+    if (!acctBan.available || ipBans.some((b) => !b.available) || !devBan.available) {
       return jsonResponse(
         { success: false, error: "service_unavailable", message: "Unable to verify status." },
         503,
@@ -173,6 +198,20 @@ export function createCheckQuotaHandler(deps: CheckQuotaDeps) {
       });
       return jsonResponse(
         { success: false, error: "ip_banned", message: matchedIpBan.reason || "Network restricted." },
+        403,
+        corsHeaders,
+      );
+    }
+    if (devBan.banned) {
+      await logSecurityEvent(deps.client, {
+        source: SOURCE,
+        eventType: "device_banned",
+        ip: clientIp,
+        accountId,
+        reason: devBan.reason,
+      });
+      return jsonResponse(
+        { success: false, error: "device_banned", message: devBan.reason || "Device restricted." },
         403,
         corsHeaders,
       );

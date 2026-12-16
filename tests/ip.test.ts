@@ -40,6 +40,13 @@ describe("IP parsing, RFC 4941 /64 grouping & anti-spoofing", () => {
     expect(isValidPublicIp("::ffff:c633:6405")).toBe(true);
     expect(isValidPublicIp("::127.0.0.1")).toBe(false);
     expect(isValidPublicIp("100::1")).toBe(false);
+
+    // N-05: RFC 4007 zone identifiers must be stripped by normalizeIp and rejected by isValidPublicIp
+    expect(normalizeIp("2001:db8:42:1::1%eth0")).toBe("2001:db8:42:1::1");
+    expect(isValidPublicIp("2001:db8:42:1::1%eth0")).toBe(false);
+    expect(isValidPublicIp("::ffff:198.51.100.5%eth0")).toBe(false);
+    expect(expandIpv6("fe80::1%eth0")).toEqual(["fe80", "0", "0", "0", "0", "0", "0", "1"]);
+    expect(expandIpv6("fe80::1%bad/zone")).toBeNull();
   });
 
   test("collapses RFC 4941 rotating IPv6 host suffixes to identical /64 bucket", () => {

@@ -313,21 +313,33 @@ BEGIN
   VALUES (p_ip_address, p_reason, v_effective_type, p_account_id, v_expires_at, now())
   ON CONFLICT (ip_key) DO UPDATE SET
     ip_address = CASE
-      WHEN public.banned_ips.ban_type = 'manual' AND EXCLUDED.ban_type <> 'manual'
+      WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+           AND public.banned_ips.ban_type = 'manual'
+           AND EXCLUDED.ban_type <> 'manual'
       THEN public.banned_ips.ip_address
       ELSE EXCLUDED.ip_address
     END,
     reason     = CASE
-      WHEN public.banned_ips.ban_type = 'manual' AND EXCLUDED.ban_type <> 'manual'
+      WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+           AND public.banned_ips.ban_type = 'manual'
+           AND EXCLUDED.ban_type <> 'manual'
       THEN public.banned_ips.reason
       ELSE EXCLUDED.reason
     END,
     ban_type   = CASE
-      WHEN public.banned_ips.ban_type = 'manual' THEN 'manual'
+      WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+           AND public.banned_ips.ban_type = 'manual'
+      THEN 'manual'
       ELSE EXCLUDED.ban_type
     END,
-    account_id = COALESCE(public.banned_ips.account_id, EXCLUDED.account_id),
+    account_id = CASE
+      WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+      THEN COALESCE(public.banned_ips.account_id, EXCLUDED.account_id)
+      ELSE EXCLUDED.account_id
+    END,
     expires_at = CASE
+      WHEN NOT (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+      THEN EXCLUDED.expires_at
       WHEN public.banned_ips.expires_at IS NULL OR EXCLUDED.expires_at IS NULL THEN NULL
       ELSE GREATEST(public.banned_ips.expires_at, EXCLUDED.expires_at)
     END,
@@ -356,21 +368,33 @@ BEGIN
       VALUES (v_other_ip, p_reason, v_effective_type, p_account_id, v_expires_at, now())
       ON CONFLICT (ip_key) DO UPDATE SET
         ip_address = CASE
-          WHEN public.banned_ips.ban_type = 'manual' AND EXCLUDED.ban_type <> 'manual'
+          WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+               AND public.banned_ips.ban_type = 'manual'
+               AND EXCLUDED.ban_type <> 'manual'
           THEN public.banned_ips.ip_address
           ELSE EXCLUDED.ip_address
         END,
         reason     = CASE
-          WHEN public.banned_ips.ban_type = 'manual' AND EXCLUDED.ban_type <> 'manual'
+          WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+               AND public.banned_ips.ban_type = 'manual'
+               AND EXCLUDED.ban_type <> 'manual'
           THEN public.banned_ips.reason
           ELSE EXCLUDED.reason
         END,
         ban_type   = CASE
-          WHEN public.banned_ips.ban_type = 'manual' THEN 'manual'
+          WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+               AND public.banned_ips.ban_type = 'manual'
+          THEN 'manual'
           ELSE EXCLUDED.ban_type
         END,
-        account_id = COALESCE(public.banned_ips.account_id, EXCLUDED.account_id),
+        account_id = CASE
+          WHEN (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+          THEN COALESCE(public.banned_ips.account_id, EXCLUDED.account_id)
+          ELSE EXCLUDED.account_id
+        END,
         expires_at = CASE
+          WHEN NOT (public.banned_ips.expires_at IS NULL OR public.banned_ips.expires_at > now())
+          THEN EXCLUDED.expires_at
           WHEN public.banned_ips.expires_at IS NULL OR EXCLUDED.expires_at IS NULL THEN NULL
           ELSE GREATEST(public.banned_ips.expires_at, EXCLUDED.expires_at)
         END,
@@ -488,40 +512,8 @@ REVOKE ALL ON FUNCTION public.ban_account(TEXT, TEXT, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.ban_account(TEXT, TEXT, TEXT) TO service_role;
 
 -- ============================================================================
--- 5. FIRST-TOUCH DEVICE SIGHTING + ACTIVE RISK SCORE ACCUMULATION
+-- 5. ACTIVE RISK SCORE ACCUMULATION
 -- ============================================================================
-CREATE OR REPLACE FUNCTION public.touch_device_sighting(p_visitor_id TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_reason TEXT;
-BEGIN
-  IF p_visitor_id IS NULL OR p_visitor_id !~ '^[A-Za-z0-9_-]{8,64}$' THEN
-    RETURN jsonb_build_object('recorded', false, 'banned', false, 'reason', NULL);
-  END IF;
-
-  INSERT INTO public.device_fingerprints (visitor_id, last_seen)
-  VALUES (p_visitor_id, now())
-  ON CONFLICT (visitor_id) DO UPDATE SET last_seen = now();
-
-  SELECT bd.reason INTO v_reason
-  FROM public.banned_devices bd
-  WHERE bd.visitor_id = p_visitor_id
-  LIMIT 1;
-
-  IF FOUND THEN
-    RETURN jsonb_build_object('recorded', true, 'banned', true, 'reason', v_reason);
-  END IF;
-
-  RETURN jsonb_build_object('recorded', true, 'banned', false, 'reason', NULL);
-END;
-$$;
-
-REVOKE ALL ON FUNCTION public.touch_device_sighting(TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.touch_device_sighting(TEXT) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.increment_device_risk_score(
   p_visitor_id TEXT,

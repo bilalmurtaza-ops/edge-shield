@@ -20,22 +20,38 @@ export function extractVerifiedAccountId(
 ): string | null {
   if (!user) return null;
 
-  const metaAccountId = user.app_metadata?.account_id;
-  if (isValidAccountId(metaAccountId)) {
+  const metaAccountId = isValidAccountId(user.app_metadata?.account_id)
+    ? (user.app_metadata!.account_id as string)
+    : null;
+
+  const validIdentities = Array.isArray(user.identities)
+    ? user.identities.filter((id) => isValidAccountId(id?.provider_id))
+    : [];
+
+  // Verified OAuth identities take precedence over cached app_metadata.account_id
+  // so stale/mismatched metadata cannot override live identity binding.
+  if (validIdentities.length > 0) {
+    if (requiredProvider) {
+      const match = validIdentities.find((id) => id?.provider === requiredProvider);
+      return isValidAccountId(match?.provider_id) ? match.provider_id : null;
+    }
+    if (metaAccountId && validIdentities.some((id) => id?.provider_id === metaAccountId)) {
+      return metaAccountId;
+    }
+    const firstId = validIdentities[0]?.provider_id;
+    return isValidAccountId(firstId) ? firstId : null;
+  }
+
+  if (requiredProvider) {
+    return null;
+  }
+
+  if (metaAccountId) {
     return metaAccountId;
   }
 
-  if (Array.isArray(user.identities)) {
-    const match = requiredProvider
-      ? user.identities.find((id) => id?.provider === requiredProvider)
-      : user.identities.find((id) => isValidAccountId(id?.provider_id));
-    if (isValidAccountId(match?.provider_id)) {
-      return match.provider_id;
-    }
-  }
-
   // Fallback for single-provider setups with server-issued UUID subject
-  if (!requiredProvider && isValidAccountId(user.id)) {
+  if (isValidAccountId(user.id)) {
     return user.id;
   }
 

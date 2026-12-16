@@ -1,6 +1,7 @@
 import {
   escapeWebhookInline,
   extractVerifiedAccountId,
+  getStampedAccountId,
   sendSecurityAlert,
   validateIdentityBinding,
   validateStampFreshness,
@@ -292,6 +293,19 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
       }
     };
 
+    if (stampCheck.reason === "identity_mismatch") {
+      await revokeStamp();
+      await logSecurityEvent(deps.client, {
+        source: SOURCE,
+        eventType: "identity_mismatch",
+        ip: clientIp,
+        visitorId,
+        accountId: getStampedAccountId(user),
+        reason: "Stamped account_id does not match verified OAuth identities",
+      });
+      return jsonResponse({ success: false, error: "identity_mismatch" }, 403, corsHeaders);
+    }
+
     // ========================================================================
     // PATH A: ALREADY STAMPED USER
     // ========================================================================
@@ -512,7 +526,7 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
           if (visitorId) {
             await incrementDeviceRiskScore(deps.client, visitorId, 25);
           } else {
-            await incrementLinkedDevicesRiskScore(deps.client, accountId, 25);
+            await incrementLinkedDevicesRiskScore(deps.client, pathALinkedLookups, 25);
           }
           await logSecurityEvent(deps.client, {
             source: SOURCE,
@@ -812,7 +826,14 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
         if (visitorId) {
           await incrementDeviceRiskScore(deps.client, visitorId, 25);
         } else {
-          await incrementLinkedDevicesRiskScore(deps.client, accountId, 25);
+          await incrementLinkedDevicesRiskScore(
+            deps.client,
+            [
+              { column: "user_id", value: user.id },
+              { column: "account_id", value: accountId },
+            ],
+            25,
+          );
         }
         await logSecurityEvent(deps.client, {
           source: SOURCE,

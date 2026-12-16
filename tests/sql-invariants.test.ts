@@ -79,9 +79,11 @@ describe("PostgreSQL SQL security invariants static verifier", () => {
     expect(rpcSql).toContain("GREATEST(public.banned_ips.expires_at, EXCLUDED.expires_at)");
     expect(rpcSql).toContain("IF v_expires_at IS NULL THEN");
 
-    // F-09 & F-14 & F-02 invariants
+    // F-09 & F-14 & F-02 & N-04 & N-06 invariants
     expect(schemaSql).toContain("'::ffff:0:0/96'::inet");
     expect(rpcSql).toContain("FOR UPDATE SKIP LOCKED");
+    expect(rpcSql).toContain("public.banned_ips.expires_at > now()");
+    expect(rpcSql).not.toContain("touch_device_sighting");
     expect(cronSql).toContain("CREATE OR REPLACE FUNCTION public.decay_device_risk_scores(");
     expect(cronSql).toContain("GRANT EXECUTE ON FUNCTION public.decay_device_risk_scores");
   });
