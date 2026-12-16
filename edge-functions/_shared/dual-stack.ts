@@ -1,5 +1,5 @@
 import { verifyIpAttestation } from "./attestation.ts";
-import { isIpv4, isValidPublicIp, normalizeIp } from "./ip.ts";
+import { canonicalIpKey, isIpv4, isValidPublicIp, normalizeIp } from "./ip.ts";
 import { consumeNonceOnce } from "./replay.ts";
 import { resolveStoredSiblingIp } from "./security-db.ts";
 import type { DbClientLike } from "./types.ts";
@@ -27,6 +27,20 @@ export interface DualStackResolution {
   attestationReplayDetected: boolean;
 }
 
+function dedupeByCanonicalIp(values: Array<string | null>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    if (!val) continue;
+    const key = canonicalIpKey(val);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
 export async function resolveDualStackIps(opts: {
   client: DbClientLike;
   accountId: string;
@@ -38,6 +52,7 @@ export async function resolveDualStackIps(opts: {
   nowMs?: number;
 }): Promise<DualStackResolution> {
   const observedIp = normalizeIp(opts.observedIp);
+  const observedKey = canonicalIpKey(observedIp);
   const currentIsV4 = isIpv4(observedIp);
 
   let attestedAltIp: string | null = null;
@@ -51,7 +66,7 @@ export async function resolveDualStackIps(opts: {
       });
       if (
         verified.valid &&
-        verified.payload.ip !== observedIp &&
+        canonicalIpKey(verified.payload.ip) !== observedKey &&
         isIpv4(verified.payload.ip) !== currentIsV4
       ) {
         const nonceRes = await consumeNonceOnce(
@@ -77,16 +92,19 @@ export async function resolveDualStackIps(opts: {
     observedIp,
   );
   const validatedAltIp = attestedAltIp ?? storedAltIp;
+  const attestedKey = attestedAltIp ? canonicalIpKey(attestedAltIp) : null;
+  const storedKey = storedAltIp ? canonicalIpKey(storedAltIp) : null;
 
   let claimedAltIp: string | null = null;
   for (const rawHint of [opts.clientIpv4Hint, opts.clientIpv6Hint]) {
     if (typeof rawHint !== "string") continue;
+    if (!isValidPublicIp(rawHint)) continue;
     const candidate = normalizeIp(rawHint);
+    const candidateKey = canonicalIpKey(candidate);
     if (
-      candidate !== observedIp &&
-      candidate !== attestedAltIp &&
-      candidate !== storedAltIp &&
-      isValidPublicIp(candidate) &&
+      candidateKey !== observedKey &&
+      candidateKey !== attestedKey &&
+      candidateKey !== storedKey &&
       isIpv4(candidate) !== currentIsV4
     ) {
       claimedAltIp = candidate;
@@ -97,17 +115,13 @@ export async function resolveDualStackIps(opts: {
   const ipv4Address = currentIsV4 ? observedIp : validatedAltIp;
   const ipv6Address = !currentIsV4 ? observedIp : validatedAltIp;
 
-  const verifiedIps = Array.from(
-    new Set([observedIp, attestedAltIp, storedAltIp].filter((v): v is string => Boolean(v))),
-  );
-
-  const ipsToBanScreen = Array.from(
-    new Set(
-      [observedIp, attestedAltIp, storedAltIp, claimedAltIp].filter(
-        (v): v is string => Boolean(v),
-      ),
-    ),
-  );
+  const verifiedIps = dedupeByCanonicalIp([observedIp, attestedAltIp, storedAltIp]);
+  const ipsToBanScreen = dedupeByCanonicalIp([
+    observedIp,
+    attestedAltIp,
+    storedAltIp,
+    claimedAltIp,
+  ]);
 
   return {
     observedIp,

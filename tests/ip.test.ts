@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  canonicalIpKey,
   expandIpv6,
   getTrustedClientIp,
   ipGroupKey,
@@ -47,6 +48,12 @@ describe("IP parsing, RFC 4941 /64 grouping & anti-spoofing", () => {
     expect(isValidPublicIp("::ffff:198.51.100.5%eth0")).toBe(false);
     expect(expandIpv6("fe80::1%eth0")).toEqual(["fe80", "0", "0", "0", "0", "0", "0", "1"]);
     expect(expandIpv6("fe80::1%bad/zone")).toBeNull();
+
+    // R-02 & R-03: malformed zones stay rejected after normalizeIp, and canonicalIpKey normalizes casing/zero-padding
+    expect(isValidIpAddress("fe80::1%bad/zone")).toBe(false);
+    expect(getTrustedClientIp({ remoteAddr: { hostname: "fe80::1%bad/zone" } })).toBeNull();
+    expect(isValidIpAddress("fe80::1%eth0")).toBe(true);
+    expect(canonicalIpKey("2001:DB8:0042::1")).toBe(canonicalIpKey("2001:db8:42::1"));
   });
 
   test("collapses RFC 4941 rotating IPv6 host suffixes to identical /64 bucket", () => {

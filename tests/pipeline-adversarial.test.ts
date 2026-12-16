@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { signIpAttestation } from "../edge-functions/_shared/attestation.ts";
 import type { EdgeSecurityConfig } from "../edge-functions/_shared/config.ts";
+import { resolveDualStackIps } from "../edge-functions/_shared/dual-stack.ts";
 import { createVpnVault } from "../edge-functions/_shared/vpn-vault.ts";
 import { createAttestIpHandler } from "../edge-functions/attest-ip/handler.ts";
 import { createCheckIpSecurityHandler } from "../edge-functions/check-ip-security/handler.ts";
@@ -1379,5 +1380,103 @@ describe("Re-Audit Hardening Regressions (N-01 through N-06)", () => {
     expect(db.bannedIps.has("198.51.100.160")).toBe(true);
     expect(db.bannedIps.has("2001:db8:999")).toBe(false);
     expect(db.bannedDevices.has("sym_dev_01")).toBe(true);
+  });
+
+  test("R-01: validateStampFreshness rejects & revokes unlinked/empty identities when REQUIRED_OAUTH_PROVIDER is set", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig({ requiredOAuthProvider: "discord" });
+    const { verify, checkQuota, action } = makeHandlers(db, config);
+    const nowIso = new Date(db.nowMs).toISOString();
+
+    db.registerUser("tok-empty-id", {
+      id: "u-empty",
+      identities: [],
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "discord_unlinked_1" },
+    });
+    db.registerUser("tok-undef-id", {
+      id: "u-undef",
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "discord_unlinked_2" },
+    });
+    db.registerUser("tok-empty-act", {
+      id: "u-empty-act",
+      identities: [],
+      app_metadata: { verified_member: true, verified_at: nowIso, account_id: "discord_unlinked_3" },
+    });
+
+    const vRes = await verify(
+      new Request("https://edge.example/verify-session", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-empty-id" },
+        body: JSON.stringify({ visitor_id: "r01_dev_01" }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.170" } },
+    );
+    expect(vRes.status).toBe(403);
+    expect((await vRes.json()).error).toBe("identity_mismatch");
+    expect(db.getUserById("u-empty")?.app_metadata?.verified_member).toBe(false);
+
+    const qRes = await checkQuota(
+      new Request("https://edge.example/check-quota", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-undef-id" },
+      }),
+      { remoteAddr: { hostname: "198.51.100.171" } },
+    );
+    expect(qRes.status).toBe(403);
+    expect((await qRes.json()).error).toBe("membership_required");
+    expect(db.getUserById("u-undef")?.app_metadata?.verified_member).toBe(false);
+
+    const aRes = await action(
+      new Request("https://edge.example/protected-action", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-empty-act", "user-agent": BROWSER_UA },
+        body: JSON.stringify({
+          resourceId: "r-01",
+          timestamp: db.nowMs,
+          nonce: "r01_empty_ident_nonce",
+          visitor_id: "r01_dev_03",
+        }),
+      }),
+      { remoteAddr: { hostname: "198.51.100.172" } },
+    );
+    expect(aRes.status).toBe(403);
+    expect((await aRes.json()).error).toBe("membership_required");
+    expect(db.getUserById("u-empty-act")?.app_metadata?.verified_member).toBe(false);
+  });
+
+  test("R-03: dual-stack resolution canonicalizes IPv6 hints to prevent duplicate ipsToBanScreen & rejects %zone hints", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig();
+    const token = await signIpAttestation({
+      ip: "2001:db8:42::1",
+      family: "v6",
+      secret: config.attestationSecret,
+      nowMs: db.nowMs,
+    });
+
+    // Matching hint with uppercase/leading-zero expansion must NOT become claimedAltIp or duplicate ipsToBanScreen
+    const resolved = await resolveDualStackIps({
+      client: db,
+      accountId: "acct_canon",
+      observedIp: "198.51.100.180",
+      attestationSecret: config.attestationSecret,
+      ipAttestations: [token],
+      clientIpv6Hint: "2001:DB8:0042:0000::1",
+      nowMs: db.nowMs,
+    });
+    expect(resolved.attestedAltIp).toBe("2001:db8:42::1");
+    expect(resolved.claimedAltIp).toBeNull();
+    expect(resolved.ipsToBanScreen).toEqual(["198.51.100.180", "2001:db8:42::1"]);
+
+    // Zoned IPv6 hint is rejected cleanly
+    const zoned = await resolveDualStackIps({
+      client: db,
+      accountId: "acct_canon",
+      observedIp: "198.51.100.181",
+      attestationSecret: config.attestationSecret,
+      clientIpv6Hint: "2001:db8:42:1::1%eth0",
+      nowMs: db.nowMs,
+    });
+    expect(zoned.claimedAltIp).toBeNull();
   });
 });

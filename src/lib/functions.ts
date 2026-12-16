@@ -8,11 +8,16 @@ export interface FunctionResult<T> {
   error: FunctionError | null;
 }
 
+const DEFAULT_FUNCTION_TIMEOUT_MS = 10_000;
+
 export async function callFunction<T = Record<string, unknown>>(
   url: string,
   body: Record<string, unknown>,
   accessToken?: string,
+  timeoutMs = DEFAULT_FUNCTION_TIMEOUT_MS,
 ): Promise<FunctionResult<T>> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -21,6 +26,7 @@ export async function callFunction<T = Record<string, unknown>>(
         ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
       },
       body: JSON.stringify(body),
+      signal: controller.signal,
     });
 
     let json: unknown = null;
@@ -50,6 +56,8 @@ export async function callFunction<T = Record<string, unknown>>(
       data: null,
       error: { message: err instanceof Error ? err.message : "Network error" },
     };
+  } finally {
+    globalThis.clearTimeout(timer);
   }
 }
 

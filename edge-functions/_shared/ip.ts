@@ -82,8 +82,9 @@ export function expandIpv6(input: string): string[] | null {
 }
 
 /**
- * Unwrap ALL IPv4-mapped IPv6 forms (dotted-quad ::ffff:1.2.3.4, hex
- * ::ffff:7f00:1, and expanded 0:0:0:0:0:ffff:127.0.0.1) case-insensitively.
+ * Unwrap valid IPv4-mapped IPv6 forms (::ffff:0:0/96) to dotted-quad IPv4 and
+ * strip validated %zone suffixes from valid IPv6 addresses. Invalid inputs are
+ * returned unchanged so downstream validators reject malformed zones accurately.
  */
 export function normalizeIp(ip: string): string {
   const trimmed = ip.trim();
@@ -91,11 +92,10 @@ export function normalizeIp(ip: string): string {
   if (isValidIpv4(trimmed)) return trimmed;
 
   if (trimmed.includes(":")) {
-    const zoneAt = trimmed.indexOf("%");
-    const baseIp = zoneAt === -1 ? trimmed : trimmed.slice(0, zoneAt);
     const groups = expandIpv6(trimmed);
+    if (!groups) return trimmed;
+
     if (
-      groups &&
       groups[0] === "0" &&
       groups[1] === "0" &&
       groups[2] === "0" &&
@@ -107,10 +107,26 @@ export function normalizeIp(ip: string): string {
       const lo = parseInt(groups[7], 16);
       return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
     }
-    return baseIp;
+
+    const zoneAt = trimmed.indexOf("%");
+    return zoneAt === -1 ? trimmed : trimmed.slice(0, zoneAt);
   }
 
   return trimmed;
+}
+
+/**
+ * Canonical lowercase comparison key (expanded unpadded hextets for IPv6,
+ * lowercase dotted-quad for IPv4/unwrapped IPv4-mapped) to eliminate string
+ * formatting drift across lookups and deduplication.
+ */
+export function canonicalIpKey(ip: string): string {
+  const normalized = normalizeIp(ip);
+  if (normalized.includes(":")) {
+    const expanded = expandIpv6(normalized);
+    if (expanded) return expanded.join(":");
+  }
+  return normalized.toLowerCase();
 }
 
 export function isValidIpAddress(ip: string): boolean {

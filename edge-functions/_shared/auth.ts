@@ -8,8 +8,8 @@ export function isValidAccountId(value: unknown): value is string {
 
 /**
  * Extract canonical external account identifier from SERVER-CONTROLLED fields only:
- *   1. user.app_metadata.account_id (service-role written)
- *   2. user.identities[].provider_id (GoTrue OAuth verified)
+ *   1. user.identities[].provider_id (GoTrue OAuth verified, takes precedence)
+ *   2. user.app_metadata.account_id (service-role fallback when no identities exist)
  *
  * user.user_metadata is strictly excluded because authenticated clients can
  * mutate it via supabase.auth.updateUser({ data }).
@@ -119,15 +119,16 @@ export function validateStampFreshness(
   const validIdentities = Array.isArray(user.identities)
     ? user.identities.filter((id) => isValidAccountId(id?.provider_id))
     : [];
-  if (validIdentities.length > 0) {
-    if (requiredProvider) {
-      const providerIdentity = validIdentities.find((id) => id?.provider === requiredProvider);
-      if (!providerIdentity || providerIdentity.provider_id !== stampedAccountId) {
-        return { valid: false, reason: "identity_mismatch", accountId: null };
-      }
-    } else if (!validIdentities.some((id) => id?.provider_id === stampedAccountId)) {
+  if (requiredProvider) {
+    const providerIdentity = validIdentities.find((id) => id?.provider === requiredProvider);
+    if (!providerIdentity || providerIdentity.provider_id !== stampedAccountId) {
       return { valid: false, reason: "identity_mismatch", accountId: null };
     }
+  } else if (
+    validIdentities.length > 0 &&
+    !validIdentities.some((id) => id?.provider_id === stampedAccountId)
+  ) {
+    return { valid: false, reason: "identity_mismatch", accountId: null };
   }
 
   const verifiedAtRaw = user.app_metadata?.verified_at;

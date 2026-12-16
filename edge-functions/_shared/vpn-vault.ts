@@ -1,4 +1,4 @@
-import { expandIpv6, normalizeIp } from "./ip.ts";
+import { canonicalIpKey } from "./ip.ts";
 import type { DbClientLike, FetchLike, IpCheckResult } from "./types.ts";
 
 export const IP_CACHE_TTL_CLEAN_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -32,15 +32,6 @@ export interface VpnVaultOptions {
   vpnTtlMs?: number;
   cooldownMs?: number;
   timeoutMs?: number;
-}
-
-function canonicalIpCompareKey(addr: string): string {
-  const normalized = normalizeIp(addr);
-  if (normalized.includes(":")) {
-    const expanded = expandIpv6(normalized);
-    if (expanded) return expanded.join(":");
-  }
-  return normalized.toLowerCase();
 }
 
 export function isCacheFresh(
@@ -184,13 +175,13 @@ export function createVpnVault(options: VpnVaultOptions) {
       if (typeof direct === "object" && direct !== null) {
         ipInfo = direct as Record<string, unknown>;
       } else {
-        const wanted = canonicalIpCompareKey(ip);
+        const wanted = canonicalIpKey(ip);
         for (const [key, value] of Object.entries(data ?? {})) {
           if (key === "status") continue;
           if (
             typeof value === "object" &&
             value !== null &&
-            canonicalIpCompareKey(key) === wanted
+            canonicalIpKey(key) === wanted
           ) {
             ipInfo = value as Record<string, unknown>;
             break;
