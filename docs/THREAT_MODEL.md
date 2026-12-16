@@ -4,9 +4,9 @@
 No internet-facing web application without mandatory hardware-backed attestation (e.g., WebAuthn device-bound keys or enterprise mTLS) is strictly "unbreakable" against a determined adversary with unlimited residential IPs, headless browsers, and fresh verified OAuth accounts.
 
 **EdgeShield's objective is asymmetric cost escalation and zero silent-bypass failure modes:**
-1. Eliminate free/cheap bypasses (header spoofing, IPv6 `/128` suffix rotation, dual-stack IPv4/IPv6 switching, multi-account quota stacking, nonce replay, fingerprint suppression, upsert-before-check races).
+1. Eliminate free/cheap bypasses (header spoofing, IPv6 `/128` suffix rotation, dual-stack IPv4/IPv6 switching, multi-account quota stacking, nonce replay, fingerprint suppression, upsert-before-check and TOCTOU device-binding races, and cross-user `visitor_id` risk poisoning).
 2. Fail **closed** (`503`) whenever a ban check, rate limiter, or quota RPC cannot answer cleanly.
-3. Separate **server-observed evidence** from **client-claimed hints** so attackers can never weaponize security controls against legitimate third parties (targeted DoS).
+3. Separate **server-observed evidence** from **client-claimed hints** so attackers can never weaponize security controls against legitimate third parties (e.g., targeted DoS via `claimed_alt_ip` spoofing or foreign `visitor_id` risk-score poisoning).
 4. Ensure forensic visibility scales with attack volume, not clean traffic volume.
 
 ---
@@ -46,7 +46,7 @@ No internet-facing web application without mandatory hardware-backed attestation
 |---|---|---|
 | `is_ip_banned`, `is_account_banned`, `checkDeviceBanned`, `checkAnyLinkedDeviceBanned` | **Fail Closed (`503`)** | A transient DB hiccup must never turn the entire ban wall into "allowed". |
 | `enforce_rate_limit_atomic`, `register_nonce_once`, `consume_daily_quota_atomic` | **Fail Closed (`503`)** | Unmetered requests during DB degradation enable burst/quota exhaustion attacks. |
-| `checkDeviceIdentityGraph`, `checkAnyLinkedDeviceSuspicious` | **Fail Closed (`503`)** | Deterministic 1-device-1-account and device-risk traps must not open on read errors. |
+| `checkDeviceIdentityGraph`, `checkAnyLinkedDeviceSuspicious`, `link_device_to_account_atomic` | **Fail Closed (`503`)** | Deterministic 1-device-1-account, atomic binding, and device-risk traps must not open on DB errors. |
 | `checkIpSecurityWithCache` (VPN Vault) | **Stale Cache First → Fail Closed (`503`)** (unless `IP_REPUTATION_FAIL_OPEN=true`) | Preserves known VPN blocks during provider outages; avoids free VPN bypass. |
 | `check_ip_account_graph` (THE NET) | **Fail Open (logged)** | Probabilistic CGNAT threshold heuristic; deterministic ban checks handle hard blocks. |
 | `log_security_event` / `sendSecurityAlert` | **Swallow Errors** | Telemetry/webhook outages must never break request verdicts or block legitimate users. |
@@ -59,4 +59,4 @@ Senior reviewers expect explicit boundaries rather than security theater:
 1. **Browser Fingerprint Mutability:** Open-source FingerprintJS can be altered by anti-detect browsers or clearing/spoofing Canvas/WebGL entropy. EdgeShield mitigates this via multi-layer correlation (`check_ip_account_graph` on `/64`, decoupled `daily_ip_quotas`, scheduled risk-score decay on non-banned devices, and linked-device ban + risk enforcement when fingerprints are omitted).
 2. **Residential Proxies:** IP reputation feeds flag known VPN, Tor, and datacenter subnets (`proxy`, `type`, `risk >= 66`), but clean residential P2P proxies remain indistinguishable at Layer 3. Behavioral rate limits, burst cooldowns, and IP-subnet aggregate quotas bound per-subnet impact.
 3. **Shared CGNAT Carriers:** Mobile carriers and university NAT gateways legitimately place many distinct users behind one IPv4 or shared `/64`. `IP_GRAPH_MAX_ACCOUNTS`, `IP_GRAPH_WINDOW_DAYS`, and `DAILY_IP_LIMIT` must be tuned carefully for high-CGNAT user bases.
-4. **Module-Level Circuit Breakers:** In-isolate cooldown variables (`poolExhaustedUntil`) apply per Deno Deploy isolate; distributed rate limits (`rate_limit_state`) provide global coordination.
+4. **Module-Level Circuit Breakers:** In-isolate cooldown variables (`poolExhaustedUntil` for `5m` quota exhaustion and `60s` rejected-key cooldown) apply per Deno Deploy isolate; distributed rate limits (`rate_limit_state`) provide global coordination.

@@ -1,11 +1,11 @@
 # Production Security Post-Mortems & Architectural Fixes
 
-This document catalogs **12 real-world production vulnerability classes** discovered during deep static, architectural, and external security audits of this stack and resolved in **EdgeShield**. Every fix below is paired with automated regression coverage in [`tests/pipeline-adversarial.test.ts`](../tests/pipeline-adversarial.test.ts) and [`tests/sql-invariants.test.ts`](../tests/sql-invariants.test.ts).
+This document catalogs **13 real-world production vulnerability classes** discovered during deep static, architectural, and external security audits of this stack and resolved in **EdgeShield**. Every fix below is paired with automated regression coverage in [`tests/pipeline-adversarial.test.ts`](../tests/pipeline-adversarial.test.ts) and [`tests/sql-invariants.test.ts`](../tests/sql-invariants.test.ts).
 
 ---
 
 ## 1. Composite `RECORD IS NOT NULL` Silently Disabled All Permanent Bans
-- **Root Cause:** PostgreSQL evaluates `record_var IS NOT NULL` as `TRUE` **only if every column inside the composite record is non-null**. When `is_ip_banned` selected `(id, reason, expires_at) INTO v_ban` and permanent bans carried `expires_at = NULL`, `v_ban IS NOT NULL` evaluated to `FALSE`—silently turning off every permanent IP ban. The same defect affected `is_user_banned` whenever `reason` was `NULL`.
+- **Root Cause:** PostgreSQL evaluates `record_var IS NOT NULL` as `TRUE` **only if every column inside the composite record is non-null**. When `is_ip_banned` selected `(id, reason, expires_at) INTO v_ban` and permanent bans carried `expires_at = NULL`, `v_ban IS NOT NULL` evaluated to `FALSE`—silently turning off every permanent IP ban. The same defect affected `is_account_banned` whenever `reason` was `NULL`.
 - **Structural Fix:** Replaced composite null checks across `is_ip_banned`, `is_account_banned`, and `enforce_rate_limit_atomic` with `IF FOUND THEN` / `IF NOT FOUND THEN`, which reflects row presence regardless of nullable columns.
 
 ## 2. `supabase-js` Returns Errors by Value (Silent Ban-Wall Fail-Open)
@@ -38,7 +38,7 @@ This document catalogs **12 real-world production vulnerability classes** discov
 - **Structural Fix:** [`check-quota/handler.ts`](../edge-functions/check-quota/handler.ts) triggers only far above the limit (`> 2x`), passes `p_account_id: null` (temporary, address-only, zero cascade), and rate-limits alerts to once per ban window.
 
 ## 8. Fingerprint Suppression Fallback Blind Spot & Length Drift
-- **Root Cause:** When an attacker suppressed `visitor_id`, the fallback queried `user_fingerprints` with `.limit(1)`, missing bans on secondary devices. Simultaneously, `fetch-gen-data` accepted `8..64`-char visitor IDs at input validation but skipped device checks if length `< 10`.
+- **Root Cause:** When an attacker suppressed `visitor_id`, the fallback queried `user_fingerprints` with `.limit(1)`, missing bans on secondary devices. Simultaneously, the protected action gateway accepted `8..64`-char visitor IDs at input validation while device-check thresholds drifted (`< 10`).
 - **Structural Fix:** Unified [`VISITOR_ID_REGEX`](../edge-functions/_shared/ip.ts) (`8..64` chars) across all functions and SQL, and updated [`checkAnyLinkedDeviceBanned`](../edge-functions/_shared/security-db.ts) to fetch and bulk-screen *all* linked `visitor_id`s.
 
 ## 9. Missing Pre-Auth IP Throttles, Stamp Expiry Gaps & Nonce Table Flooding
@@ -50,7 +50,7 @@ This document catalogs **12 real-world production vulnerability classes** discov
   1. Exact-case `data[ip]` lookup on IPv6 responses fell through to a `clean` verdict cached for 24h; unparseable responses were not treated as errors.
   2. Cleanup routines checked `auth.role() = 'service_role'`, which is `NULL` inside `pg_cron` jobs, silently failing every night while tables grew unbounded.
   3. `user_metadata` (client-writable via `supabase.auth.updateUser`) was consulted as an identity fallback and passed unescaped into webhook embeds.
-- **Structural Fix:** Canonical IPv6 comparison via `expandIpv6()` in [`vpn-vault.ts`](../edge-functions/_shared/vpn-vault.ts) treating missing entries as `api_unparseable` errors and rotating past revoked API keys (`status: "error"`); `REVOKE/GRANT` privilege gates replacing `auth.role()` checks in [`0003_retention_and_cron.sql`](../supabase/migrations/0003_retention_and_cron.sql); and strict exclusion of `user_metadata` in [`auth.ts`](../edge-functions/_shared/auth.ts).
+- **Structural Fix:** Canonical IPv6 comparison via `canonicalIpKey()` (backed by `expandIpv6()`) in [`vpn-vault.ts`](../edge-functions/_shared/vpn-vault.ts) treating missing entries as `api_unparseable` errors and rotating past revoked API keys (`status: "error"`); `REVOKE/GRANT` privilege gates replacing `auth.role()` checks in [`0003_retention_and_cron.sql`](../supabase/migrations/0003_retention_and_cron.sql); and strict exclusion of `user_metadata` in [`auth.ts`](../edge-functions/_shared/auth.ts).
 
 ## 11. Stamped-Session Graph Bypass, Unauthenticated Risk Poisoning & Omitted `visitor_id` Gaps
 - **Root Cause:**
@@ -62,3 +62,10 @@ This document catalogs **12 real-world production vulnerability classes** discov
 ## 12. Hex IPv4-Mapped Bypass, Ban Downgrades, Streaming DoS & Single-Use Attestation `jti`
 - **Root Cause:** Literal `::ffff:` string prefix checks missed hex (`::ffff:7f00:1`) and expanded (`0:0:0:0:0:ffff:127.0.0.1`) IPv4-mapped addresses; `ban_ip` overwrote permanent manual bans on conflict; `readBoundedJson` buffered bodies before checking `maxBytes`; and `attest-ip` `jti` claims were reusable for 120s.
 - **Structural Fix:** Full `::ffff:0:0/96` unwrapping in both TS and PostgreSQL `inet` arithmetic; `UNIQUE (ip_key)` with non-downgrading `GREATEST` expiry preservation in `ban_ip`; `ReadableStream` chunk-bounded JSON reading in [`http.ts`](../edge-functions/_shared/http.ts); and single-use `jti` consumption via `register_nonce_once` in [`dual-stack.ts`](../edge-functions/_shared/dual-stack.ts).
+
+## 13. Authenticated Cross-User `visitor_id` Poisoning, Device-Link TOCTOU & Rejected-Pool Cooldown
+- **Root Cause:**
+  1. Authenticated handlers (`verify-session`, `protected-action`) trusted caller-supplied `visitor_id` strings for risk-score penalties before proving device ownership—allowing an attacker knowing a victim's `visitor_id` to lock the victim out (`risk_score >= 50`) in two requests via Gate 8 replay or alt-account collision.
+  2. `checkDeviceIdentityGraph` (`SELECT`) and `linkDeviceToAccount` (`UPSERT`) ran as separate non-locking round-trips with `PRIMARY KEY (user_id, visitor_id)`, allowing concurrent requests from two accounts to both bind the same fresh `visitor_id`.
+  3. When every ProxyCheck key returned `401`/`403`/`status: "error"`, the vault breaker never tripped (`allQuotaExhausted = false`), causing full-pool upstream retry fan-out on every request.
+- **Structural Fix:** Added [`penalizeOwnedOrLinkedDevice`](../edge-functions/_shared/security-db.ts) (routing penalties away from foreign `visitor_id`s onto the caller's own linked devices) alongside returning `linkedAccountIds` even on elevated-risk verdicts; added [`link_device_to_account_atomic`](../supabase/migrations/0002_atomic_security_rpcs.sql) serialized under `pg_advisory_xact_lock(hashtextextended('dev:' || p_visitor_id, 0))` with explicit `(now() AT TIME ZONE 'UTC')::date` quota rollovers; and added a `60s` rejected-key circuit breaker (`POOL_REJECTED_COOLDOWN_MS`) in [`vpn-vault.ts`](../edge-functions/_shared/vpn-vault.ts).

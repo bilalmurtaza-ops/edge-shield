@@ -513,7 +513,7 @@ export async function runAttackScenario(scenarioId: string): Promise<SimulationR
       stages = buildStages("ban_wall", "blocked", {
         bounds: "Canonical visitor_id regex (8..64 chars) matched 8-char ID 'shared88'",
         ban_wall:
-          "One-Device-One-Account trapped BEFORE upsert; risk_score +35; user_fingerprints untouched",
+          "One-Device-One-Account trapped BEFORE link_device_to_account_atomic; foreign visitor_id shielded from poisoning; user_fingerprints untouched",
       });
       break;
     }
