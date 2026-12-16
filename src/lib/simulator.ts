@@ -154,7 +154,7 @@ export const ATTACK_SCENARIOS: SimulationScenarioMeta[] = [
   {
     id: "alt-device-collision",
     title: "Alt-Account Same-Device Replay on Action",
-    badge: "Regression Fix #1",
+    badge: "Alt-Device Trap",
     severity: "block",
     summary:
       "Secondary authenticated account sends primary user's 8-char visitor_id directly to protected-action. Blocked BEFORE any fingerprint upsert.",
@@ -163,7 +163,7 @@ export const ATTACK_SCENARIOS: SimulationScenarioMeta[] = [
   {
     id: "quota-stacking",
     title: "Multi-Account Shared-IP Quota Stacking",
-    badge: "Regression Fix #2",
+    badge: "Shared-IP Quota",
     severity: "block",
     summary:
       "Two separate accounts on the same /64 subnet attempt to stack per-account quotas past the shared IP limit (3).",
@@ -199,7 +199,7 @@ export const ATTACK_SCENARIOS: SimulationScenarioMeta[] = [
   {
     id: "suppressed-fp-multi-device",
     title: "Suppressed Fingerprint Multi-Device Evasion",
-    badge: "Regression Fix #9",
+    badge: "Multi-Device Check",
     severity: "block",
     summary:
       "Account links 2 devices, 2nd device gets banned, user strips visitor_id from verify-session payload.",

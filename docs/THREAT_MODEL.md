@@ -48,14 +48,13 @@ No internet-facing web application without mandatory hardware-backed attestation
 | `enforce_rate_limit_atomic`, `register_nonce_once`, `consume_daily_quota_atomic` | **Fail Closed (`503`)** | Unmetered requests during DB degradation enable burst/quota exhaustion attacks. |
 | `checkDeviceIdentityGraph`, `checkAnyLinkedDeviceSuspicious`, `link_device_to_account_atomic` | **Fail Closed (`503`)** | Deterministic 1-device-1-account, atomic binding, and device-risk traps must not open on DB errors. |
 | `checkIpSecurityWithCache` (VPN Vault) | **Stale Cache First → Fail Closed (`503`)** (unless `IP_REPUTATION_FAIL_OPEN=true`) | Preserves known VPN blocks during provider outages; avoids free VPN bypass. |
-| `check_ip_account_graph` (THE NET) | **Fail Open (logged)** | Probabilistic CGNAT threshold heuristic; deterministic ban checks handle hard blocks. |
+| `check_ip_account_graph` (IP Graph) | **Fail Open (logged)** | Probabilistic CGNAT threshold heuristic; deterministic ban checks handle hard blocks. |
 | `log_security_event` / `sendSecurityAlert` | **Swallow Errors** | Telemetry/webhook outages must never break request verdicts or block legitimate users. |
 | Client-side Blocker / IP Probes | **Advisory Only** | Network filters or IPv4-only ISPs must never lock out legitimate visitors pre-login. |
 
 ---
 
-## 5. Honest Residual Limitations (Known Trade-offs)
-Senior reviewers expect explicit boundaries rather than security theater:
+## 5. Residual Limitations & Known Trade-offs
 1. **Browser Fingerprint Mutability:** Open-source FingerprintJS can be altered by anti-detect browsers or clearing/spoofing Canvas/WebGL entropy. EdgeShield mitigates this via multi-layer correlation (`check_ip_account_graph` on `/64`, decoupled `daily_ip_quotas`, scheduled risk-score decay on non-banned devices, and linked-device ban + risk enforcement when fingerprints are omitted).
 2. **Residential Proxies:** IP reputation feeds flag known VPN, Tor, and datacenter subnets (`proxy`, `type`, `risk >= 66`), but clean residential P2P proxies remain indistinguishable at Layer 3. Behavioral rate limits, burst cooldowns, and IP-subnet aggregate quotas bound per-subnet impact.
 3. **Shared CGNAT Carriers:** Mobile carriers and university NAT gateways legitimately place many distinct users behind one IPv4 or shared `/64`. `IP_GRAPH_MAX_ACCOUNTS`, `IP_GRAPH_WINDOW_DAYS`, and `DAILY_IP_LIMIT` must be tuned carefully for high-CGNAT user bases.

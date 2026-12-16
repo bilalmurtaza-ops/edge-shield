@@ -2,7 +2,7 @@
 
 **EdgeShield** is a production-hardened reference architecture for protecting browser-facing serverless APIs against multi-accounting, VPN/proxy evasion, IPv6 rotation, quota stacking, replay attacks, and targeted denial-of-service.
 
-It extracts and hardens a battle-tested multi-layer edge security stack—combining **Deno Deploy edge enforcement** (with no platform JWT gate), **PostgreSQL `SECURITY DEFINER` atomic primitives**, **Web Crypto HMAC-SHA256 dual-stack IPv4/IPv6 attestation**, and an **interactive AppSec Operations Console** that executes the real handlers offline against an in-browser deterministic database simulator.
+It implements a multi-layer edge security stack combining **Deno Deploy edge enforcement** (with no platform JWT gate), **PostgreSQL `SECURITY DEFINER` atomic primitives**, **Web Crypto HMAC-SHA256 dual-stack IPv4/IPv6 attestation**, and an **interactive AppSec Operations Console** that executes the real handlers offline against an in-browser deterministic database simulator.
 
 ---
 
