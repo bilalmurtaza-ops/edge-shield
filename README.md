@@ -77,12 +77,55 @@ No Supabase project or external API keys are required to run the full test suite
 
 ```bash
 bun install
-bun test        # Runs unit, HMAC, replay, VPN vault, end-to-end adversarial, SQL-invariant, and sanitization suites
+bun test        # Runs unit, HMAC, replay, VPN vault, SDK, adversarial, SQL-invariant, and sanitization suites
 bun run typecheck
 bun run build
 bun run lint
 bun run dev     # Launches the interactive AppSec Operations Console at http://localhost:5173
 ```
+
+---
+
+## Adopt in Your Website (Turnkey SDK)
+
+Drop [`sdk/client.ts`](sdk/client.ts) into any frontend and [`sdk/server.ts`](sdk/server.ts) into your API backend to get **100% parity** with EdgeShield's security stack without rewriting the client plumbing:
+
+```ts
+// Frontend (sdk/client.ts) — handles fingerprinting (monitoring:false), fresh single-use
+// dual-stack attestations, CSPRNG nonces, and safe transport retries automatically.
+import { createEdgeShieldClient } from "./sdk/client";
+
+const shield = createEdgeShieldClient({
+  endpoints: {
+    attestV4: import.meta.env.VITE_FN_ATTEST_V4,
+    attestV6: import.meta.env.VITE_FN_ATTEST_V6,
+    checkIpSecurity: import.meta.env.VITE_FN_CHECK_IP,
+    verifySession: import.meta.env.VITE_FN_VERIFY_SESSION,
+    checkQuota: import.meta.env.VITE_FN_CHECK_QUOTA,
+    protectedAction: import.meta.env.VITE_FN_PROTECTED_ACTION,
+  },
+  getAccessToken: async () => session?.access_token ?? null,
+});
+
+const gate = await shield.protectedAction("export-report");
+if (gate.ok && gate.data?.receipt) {
+  // Forward gate.data.receipt to your backend API
+}
+```
+
+```ts
+// Backend (sdk/server.ts) — verifies HMAC-SHA256 signature, freshness, resource/account
+// binding, and optional single-use nonce consumption before serving the request.
+import { verifyProtectedReceipt } from "./sdk/server";
+
+const check = await verifyProtectedReceipt({
+  receipt: body.receipt,
+  secret: process.env.RECEIPT_HMAC_SECRET!,
+  expectedResourceId: "export-report",
+});
+```
+
+See the full **[Turnkey Integration Guide (`docs/INTEGRATION.md`)](docs/INTEGRATION.md)** for complete setup instructions.
 
 ---
 
@@ -97,7 +140,7 @@ This provisions all 11 RLS-locked tables, generated `/64` match-key columns, ato
 
 ### 2. Deploy Edge Functions (Deno Deploy)
 Deploy each directory under `edge-functions/` as an independent project (`edge-functions/<name>/index.ts`):
-- `attest-ip` — bind two custom hostnames: an **A-record only** host (`v4.yourdomain`) and an **AAAA-record only** host (`v6.yourdomain`) so dual-stack clients prove both addresses via TCP/TLS + HMAC-SHA256.
+- `attest-ip` — bind two **unproxied (DNS-only)** hostnames: an **A-record only** host (`v4.yourdomain`, `EXPECTED_IP_FAMILY=v4`) and an **AAAA-record only** host (`v6.yourdomain`, `EXPECTED_IP_FAMILY=v6`) so dual-stack clients prove both addresses via TCP/TLS + HMAC-SHA256.
 - `check-ip-security` — pre-login gate (`GET /?vid=...`).
 - `verify-session` — session verifier, identity graph, and `app_metadata` stamper (`POST`).
 - `check-quota` — quota reader and scoped IP-only anomaly responder (`POST`).
@@ -105,8 +148,11 @@ Deploy each directory under `edge-functions/` as an independent project (`edge-f
 
 Configure secrets from [`.env.example`](.env.example).
 
-### 3. Deploy Static Frontend
-Set `VITE_*` variables from `.env.example` and deploy `dist/` (`bun run build`) to any static host supporting `_headers` (`X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`).
+### 3. Deploy Static Frontend & Verify Live
+Set `VITE_*` variables from `.env.example`, deploy `dist/` (`bun run build`) to any static host supporting `_headers` (`X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`), and run the live deployment smoke verifier:
+```bash
+bun run verify:live
+```
 
 ---
 
