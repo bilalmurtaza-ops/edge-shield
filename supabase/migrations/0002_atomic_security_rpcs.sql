@@ -621,7 +621,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_today      DATE := CURRENT_DATE;
+  v_today      DATE := (now() AT TIME ZONE 'UTC')::date;
   v_user_count INTEGER := 0;
   v_v4_count   INTEGER := 0;
   v_v6_count   INTEGER := 0;
@@ -690,7 +690,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_today     DATE := CURRENT_DATE;
+  v_today     DATE := (now() AT TIME ZONE 'UTC')::date;
   v_v4_key    TEXT := public.ip_match_key(p_ipv4);
   v_v6_key    TEXT := public.ip_match_key(p_ipv6);
   v_u_lim     INTEGER := GREATEST(COALESCE(p_user_limit, 30), 1);
@@ -824,3 +824,97 @@ $$;
 
 REVOKE ALL ON FUNCTION public.log_security_event(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.log_security_event(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) TO service_role;
+
+-- ============================================================================
+-- 9. ATOMIC ONE-DEVICE-ONE-ACCOUNT FINGERPRINT LINKER
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.link_device_to_account_atomic(
+  p_user_id        UUID,
+  p_account_id     TEXT,
+  p_visitor_id     TEXT,
+  p_ipv4           TEXT DEFAULT NULL,
+  p_ipv6           TEXT DEFAULT NULL,
+  p_claimed_alt_ip TEXT DEFAULT NULL,
+  p_now            TIMESTAMPTZ DEFAULT now(),
+  p_risk_threshold INTEGER DEFAULT 50
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_now             TIMESTAMPTZ := COALESCE(p_now, now());
+  v_threshold       INTEGER := GREATEST(COALESCE(p_risk_threshold, 50), 1);
+  v_risk_score      INTEGER := 0;
+  v_linked_accounts TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+  IF p_user_id IS NULL
+     OR p_account_id IS NULL OR btrim(p_account_id) = ''
+     OR p_visitor_id IS NULL OR btrim(p_visitor_id) = '' THEN
+    RETURN jsonb_build_object(
+      'allowed', false,
+      'reason', 'Invalid device link arguments.',
+      'linked_account_ids', '[]'::jsonb
+    );
+  END IF;
+
+  -- Serialize concurrent linking attempts per visitor_id to close the
+  -- check-then-upsert TOCTOU race condition across different accounts.
+  PERFORM pg_advisory_xact_lock(hashtextextended('dev:' || p_visitor_id, 0));
+
+  SELECT COALESCE(array_agg(DISTINCT uf.account_id), ARRAY[]::TEXT[])
+    INTO v_linked_accounts
+  FROM public.user_fingerprints uf
+  WHERE uf.visitor_id = p_visitor_id;
+
+  SELECT COALESCE(df.risk_score, 0)
+    INTO v_risk_score
+  FROM public.device_fingerprints df
+  WHERE df.visitor_id = p_visitor_id;
+
+  v_risk_score := COALESCE(v_risk_score, 0);
+
+  IF v_risk_score >= v_threshold THEN
+    RETURN jsonb_build_object(
+      'allowed', false,
+      'reason', format('Elevated device risk score (%s)', v_risk_score),
+      'linked_account_ids', to_jsonb(v_linked_accounts)
+    );
+  END IF;
+
+  IF COALESCE(array_length(v_linked_accounts, 1), 0) > 0
+     AND NOT (p_account_id = ANY(v_linked_accounts)) THEN
+    RETURN jsonb_build_object(
+      'allowed', false,
+      'reason', 'Multi-account detected: device already bound to another account.',
+      'linked_account_ids', to_jsonb(v_linked_accounts)
+    );
+  END IF;
+
+  INSERT INTO public.device_fingerprints (visitor_id, last_seen, created_at)
+  VALUES (p_visitor_id, v_now, v_now)
+  ON CONFLICT (visitor_id) DO UPDATE SET
+    last_seen = EXCLUDED.last_seen;
+
+  INSERT INTO public.user_fingerprints
+    (user_id, account_id, visitor_id, ipv4_address, ipv6_address, claimed_alt_ip, linked_at)
+  VALUES
+    (p_user_id, p_account_id, p_visitor_id, p_ipv4, p_ipv6, p_claimed_alt_ip, v_now)
+  ON CONFLICT (user_id, visitor_id) DO UPDATE SET
+    account_id     = EXCLUDED.account_id,
+    ipv4_address   = COALESCE(EXCLUDED.ipv4_address, public.user_fingerprints.ipv4_address),
+    ipv6_address   = COALESCE(EXCLUDED.ipv6_address, public.user_fingerprints.ipv6_address),
+    claimed_alt_ip = COALESCE(EXCLUDED.claimed_alt_ip, public.user_fingerprints.claimed_alt_ip),
+    linked_at      = EXCLUDED.linked_at;
+
+  RETURN jsonb_build_object(
+    'allowed', true,
+    'reason', NULL,
+    'linked_account_ids', to_jsonb(ARRAY[p_account_id])
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.link_device_to_account_atomic(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, INTEGER) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.link_device_to_account_atomic(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, INTEGER) TO service_role;

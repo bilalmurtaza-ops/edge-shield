@@ -4,6 +4,7 @@ import type { DbClientLike, FetchLike, IpCheckResult } from "./types.ts";
 export const IP_CACHE_TTL_CLEAN_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const IP_CACHE_TTL_VPN_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const POOL_EXHAUSTED_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+export const POOL_REJECTED_COOLDOWN_MS = 60 * 1000; // 1 minute
 export const PROXYCHECK_TIMEOUT_MS = 3000;
 export const RISK_SCORE_THRESHOLD = 66;
 
@@ -31,6 +32,7 @@ export interface VpnVaultOptions {
   cleanTtlMs?: number;
   vpnTtlMs?: number;
   cooldownMs?: number;
+  rejectedCooldownMs?: number;
   timeoutMs?: number;
 }
 
@@ -53,9 +55,12 @@ export function createVpnVault(options: VpnVaultOptions) {
   const cleanTtlMs = options.cleanTtlMs ?? IP_CACHE_TTL_CLEAN_MS;
   const vpnTtlMs = options.vpnTtlMs ?? IP_CACHE_TTL_VPN_MS;
   const cooldownMs = options.cooldownMs ?? POOL_EXHAUSTED_COOLDOWN_MS;
+  const rejectedCooldownMs = options.rejectedCooldownMs ?? POOL_REJECTED_COOLDOWN_MS;
   const timeoutMs = options.timeoutMs ?? PROXYCHECK_TIMEOUT_MS;
 
   let poolExhaustedUntil = 0;
+  let poolCooldownReason: "all_tokens_exhausted" | "all_tokens_rejected" =
+    "all_tokens_exhausted";
 
   async function readCache(
     cacheKey: string,
@@ -234,7 +239,7 @@ export function createVpnVault(options: VpnVaultOptions) {
     }
 
     if (nowFn() < poolExhaustedUntil) {
-      return { isVpn: false, reason: "all_tokens_exhausted", source: "error" };
+      return { isVpn: false, reason: poolCooldownReason, source: "error" };
     }
 
     let allQuotaExhausted = true;
@@ -249,12 +254,11 @@ export function createVpnVault(options: VpnVaultOptions) {
       }
     }
 
-    if (allQuotaExhausted) {
-      poolExhaustedUntil = nowFn() + cooldownMs;
-    }
+    poolCooldownReason = allQuotaExhausted ? "all_tokens_exhausted" : "all_tokens_rejected";
+    poolExhaustedUntil = nowFn() + (allQuotaExhausted ? cooldownMs : rejectedCooldownMs);
     return {
       isVpn: false,
-      reason: allQuotaExhausted ? "all_tokens_exhausted" : "all_tokens_rejected",
+      reason: poolCooldownReason,
       source: "error",
     };
   }

@@ -84,6 +84,12 @@ describe("PostgreSQL SQL security invariants static verifier", () => {
     expect(rpcSql).toContain("FOR UPDATE SKIP LOCKED");
     expect(rpcSql).toContain("public.banned_ips.expires_at > now()");
     expect(rpcSql).not.toContain("touch_device_sighting");
+    expect(rpcSql).toContain("link_device_to_account_atomic");
+    expect(rpcSql).toContain("hashtextextended('dev:' || p_visitor_id, 0)");
+    expect(rpcSql).toContain("(now() AT TIME ZONE 'UTC')::date");
+    expect(rpcSql).not.toContain("CURRENT_DATE");
+    expect(cronSql).toContain("(now() AT TIME ZONE 'UTC')::date");
+    expect(cronSql).not.toContain("CURRENT_DATE");
     expect(cronSql).toContain("CREATE OR REPLACE FUNCTION public.decay_device_risk_scores(");
     expect(cronSql).toContain("GRANT EXECUTE ON FUNCTION public.decay_device_risk_scores");
   });

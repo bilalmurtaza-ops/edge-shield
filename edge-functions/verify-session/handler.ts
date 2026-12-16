@@ -28,10 +28,9 @@ import {
   checkDeviceIdentityGraph,
   checkIpAccountGraph,
   checkIpBanned,
-  incrementDeviceRiskScore,
-  incrementLinkedDevicesRiskScore,
   linkDeviceToAccount,
   logSecurityEvent,
+  penalizeOwnedOrLinkedDevice,
   rateLimitSafe,
 } from "../_shared/security-db.ts";
 import type { DbClientLike, FetchLike, ServeInfoLike } from "../_shared/types.ts";
@@ -483,9 +482,13 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
       }
 
       if (pathADeviceGraph.suspicious) {
-        if (visitorId) {
-          await incrementDeviceRiskScore(deps.client, visitorId, 35);
-        }
+        await penalizeOwnedOrLinkedDevice(deps.client, {
+          visitorId,
+          accountId,
+          linkedLookups: pathALinkedLookups,
+          delta: 35,
+          ...(visitorId ? { knownLinkedAccountIds: pathADeviceGraph.linkedAccountIds } : {}),
+        });
         await logSecurityEvent(deps.client, {
           source: SOURCE,
           eventType: "suspicious_device",
@@ -523,11 +526,13 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
           deps.config.ipGraphMaxAccounts,
         );
         if (ipGraph.suspicious) {
-          if (visitorId) {
-            await incrementDeviceRiskScore(deps.client, visitorId, 25);
-          } else {
-            await incrementLinkedDevicesRiskScore(deps.client, pathALinkedLookups, 25);
-          }
+          await penalizeOwnedOrLinkedDevice(deps.client, {
+            visitorId,
+            accountId,
+            linkedLookups: pathALinkedLookups,
+            delta: 25,
+            ...(visitorId ? { knownLinkedAccountIds: pathADeviceGraph.linkedAccountIds } : {}),
+          });
           await logSecurityEvent(deps.client, {
             source: SOURCE,
             eventType: "ip_graph_threshold",
@@ -558,8 +563,9 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
       }
 
       if (visitorId) {
+        let linkResult: Awaited<ReturnType<typeof linkDeviceToAccount>>;
         try {
-          await linkDeviceToAccount(deps.client, {
+          linkResult = await linkDeviceToAccount(deps.client, {
             userId: user.id,
             accountId,
             visitorId,
@@ -570,6 +576,30 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
           });
         } catch {
           return jsonResponse({ success: false, error: "verification_unavailable" }, 503, corsHeaders);
+        }
+
+        if (!linkResult.allowed) {
+          await penalizeOwnedOrLinkedDevice(deps.client, {
+            visitorId,
+            accountId,
+            linkedLookups: pathALinkedLookups,
+            delta: 35,
+            knownLinkedAccountIds: linkResult.linkedAccountIds,
+          });
+          await logSecurityEvent(deps.client, {
+            source: SOURCE,
+            eventType: "suspicious_device",
+            ip: clientIp,
+            visitorId,
+            accountId,
+            reason: linkResult.reason,
+            metadata: { linked_accounts: linkResult.linkedAccountIds },
+          });
+          return jsonResponse(
+            { success: false, error: "suspicious_device", message: "Access denied due to security policy." },
+            403,
+            corsHeaders,
+          );
         }
       }
 
@@ -776,14 +806,27 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
       );
     }
 
+    const pathBLinkedLookups = [
+      { column: "user_id" as const, value: user.id },
+      { column: "account_id" as const, value: accountId },
+    ];
+    let pathBLinkedAccountIds: string[] | undefined;
+
     // 2. THE TRAP: Strict One-Device-One-Account + Risk Score check
     if (!skipDeviceChecks && visitorId) {
       const deviceGraph = await checkDeviceIdentityGraph(deps.client, visitorId, accountId);
       if (!deviceGraph.available) {
         return jsonResponse({ success: false, error: "verification_unavailable" }, 503, corsHeaders);
       }
+      pathBLinkedAccountIds = deviceGraph.linkedAccountIds;
       if (deviceGraph.suspicious) {
-        await incrementDeviceRiskScore(deps.client, visitorId, 35);
+        await penalizeOwnedOrLinkedDevice(deps.client, {
+          visitorId,
+          accountId,
+          linkedLookups: pathBLinkedLookups,
+          delta: 35,
+          knownLinkedAccountIds: deviceGraph.linkedAccountIds,
+        });
         await logSecurityEvent(deps.client, {
           source: SOURCE,
           eventType: "suspicious_device",
@@ -823,18 +866,15 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
         deps.config.ipGraphMaxAccounts,
       );
       if (ipGraph.suspicious) {
-        if (visitorId) {
-          await incrementDeviceRiskScore(deps.client, visitorId, 25);
-        } else {
-          await incrementLinkedDevicesRiskScore(
-            deps.client,
-            [
-              { column: "user_id", value: user.id },
-              { column: "account_id", value: accountId },
-            ],
-            25,
-          );
-        }
+        await penalizeOwnedOrLinkedDevice(deps.client, {
+          visitorId,
+          accountId,
+          linkedLookups: pathBLinkedLookups,
+          delta: 25,
+          ...(pathBLinkedAccountIds !== undefined
+            ? { knownLinkedAccountIds: pathBLinkedAccountIds }
+            : {}),
+        });
         await logSecurityEvent(deps.client, {
           source: SOURCE,
           eventType: "ip_graph_threshold",
@@ -886,10 +926,11 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
       }
     }
 
-    // 5. ONLY NOW persist the device & dual-stack fingerprint link
+    // 5. ONLY NOW persist the device & dual-stack fingerprint link atomically
     if (visitorId) {
+      let linkResult: Awaited<ReturnType<typeof linkDeviceToAccount>>;
       try {
-        await linkDeviceToAccount(deps.client, {
+        linkResult = await linkDeviceToAccount(deps.client, {
           userId: user.id,
           accountId,
           visitorId,
@@ -900,6 +941,30 @@ export function createVerifySessionHandler(deps: VerifySessionDeps) {
         });
       } catch {
         return jsonResponse({ success: false, error: "verification_unavailable" }, 503, corsHeaders);
+      }
+
+      if (!linkResult.allowed) {
+        await penalizeOwnedOrLinkedDevice(deps.client, {
+          visitorId,
+          accountId,
+          linkedLookups: pathBLinkedLookups,
+          delta: 35,
+          knownLinkedAccountIds: linkResult.linkedAccountIds,
+        });
+        await logSecurityEvent(deps.client, {
+          source: SOURCE,
+          eventType: "suspicious_device",
+          ip: clientIp,
+          visitorId,
+          accountId,
+          reason: linkResult.reason,
+          metadata: { linked_accounts: linkResult.linkedAccountIds },
+        });
+        return jsonResponse(
+          { success: false, error: "suspicious_device", message: "Access denied due to security policy." },
+          403,
+          corsHeaders,
+        );
       }
     }
 

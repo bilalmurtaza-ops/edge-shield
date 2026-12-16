@@ -69,11 +69,11 @@ DECLARE
   v_ip_deleted   INTEGER := 0;
 BEGIN
   DELETE FROM public.daily_account_quotas
-  WHERE limit_date < CURRENT_DATE - INTERVAL '30 days';
+  WHERE limit_date < ((now() AT TIME ZONE 'UTC')::date - 30);
   GET DIAGNOSTICS v_acct_deleted = ROW_COUNT;
 
   DELETE FROM public.daily_ip_quotas
-  WHERE limit_date < CURRENT_DATE - INTERVAL '30 days';
+  WHERE limit_date < ((now() AT TIME ZONE 'UTC')::date - 30);
   GET DIAGNOSTICS v_ip_deleted = ROW_COUNT;
 
   RETURN v_acct_deleted + v_ip_deleted;

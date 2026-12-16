@@ -210,4 +210,37 @@ describe("VPN Reputation Vault: pool rotation, circuit breaker, split TTLs & sta
     expect(outage.reason).toBe("api_error");
     expect(errCalls).toBe(1);
   });
+
+  test("opens rejected-key circuit breaker for cooldown window when ALL tokens are invalid/revoked", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    let calls = 0;
+    const vault = createVpnVault({
+      tokenPool: ["bad-1", "bad-2"],
+      nowFn: () => db.nowMs,
+      fetchFn: async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ status: "error", message: "API key invalid" }), {
+          status: 401,
+        });
+      },
+    });
+
+    const first = await vault.checkIpSecurityWithCache("198.51.100.30", "198.51.100.30", db);
+    expect(first.source).toBe("error");
+    expect(first.reason).toBe("all_tokens_rejected");
+    expect(calls).toBe(2);
+
+    // Immediate follow-up short-circuits without hitting ProxyCheck again
+    const second = await vault.checkIpSecurityWithCache("198.51.100.31", "198.51.100.31", db);
+    expect(second.source).toBe("error");
+    expect(second.reason).toBe("all_tokens_rejected");
+    expect(calls).toBe(2);
+
+    // After 60s rejectedCooldownMs elapses, pool retries once more
+    db.nowMs += 60_001;
+    const third = await vault.checkIpSecurityWithCache("198.51.100.32", "198.51.100.32", db);
+    expect(third.source).toBe("error");
+    expect(third.reason).toBe("all_tokens_rejected");
+    expect(calls).toBe(4);
+  });
 });

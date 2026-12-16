@@ -585,7 +585,8 @@ describe("Audit Remediation Regressions (F-01 through F-16)", () => {
     expect(
       db.userFingerprints.find((r) => r.account_id === "acct_alt_s" && r.visitor_id === "clean_vic_dev"),
     ).toBeUndefined();
-    expect(db.deviceFingerprints.get("clean_vic_dev")?.risk_score).toBe(35);
+    // Victim's device risk_score MUST remain 0 (shielded from cross-user poisoning)
+    expect(db.deviceFingerprints.get("clean_vic_dev")?.risk_score).toBe(0);
 
     // Follow-up protected-action by alt with clean_vic_dev still blocked
     const followUp = await action(
@@ -1478,5 +1479,173 @@ describe("Re-Audit Hardening Regressions (N-01 through N-06)", () => {
       nowMs: db.nowMs,
     });
     expect(zoned.claimedAltIp).toBeNull();
+  });
+
+  test("S-01: cross-user visitor_id risk poisoning is blocked across protected-action Gate 8/10 and verify-session Path A/B", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig();
+    const { verify, action } = makeHandlers(db, config);
+
+    db.registerUser("tok-vic", {
+      id: "u-vic-s01",
+      identities: [{ provider: "github", provider_id: "acct_vic_s01" }],
+      app_metadata: {},
+    });
+    db.registerUser("tok-atk", {
+      id: "u-atk-s01",
+      identities: [{ provider: "github", provider_id: "acct_atk_s01" }],
+      app_metadata: {},
+    });
+
+    // Victim binds their device cleanly; risk_score starts at 0
+    expect(
+      (
+        await verify(
+          new Request("https://edge.example/verify-session", {
+            method: "POST",
+            headers: { origin: ORIGIN, authorization: "Bearer tok-vic" },
+            body: JSON.stringify({ visitor_id: "victim_real_dev" }),
+          }),
+          { remoteAddr: { hostname: "198.51.100.200" } },
+        )
+      ).status,
+    ).toBe(200);
+
+    // Attacker links their own device so penalties have a real target
+    expect(
+      (
+        await verify(
+          new Request("https://edge.example/verify-session", {
+            method: "POST",
+            headers: { origin: ORIGIN, authorization: "Bearer tok-atk" },
+            body: JSON.stringify({ visitor_id: "attacker_real_dev" }),
+          }),
+          { remoteAddr: { hostname: "203.0.113.200" } },
+        )
+      ).status,
+    ).toBe(200);
+    db.registerUser("tok-atk-fresh", {
+      id: "u-atk-s01-f",
+      identities: [{ provider: "github", provider_id: "acct_atk_s01" }],
+      app_metadata: {},
+    });
+
+    // 1. Pre-consume nonce so Gate 8 triggers 409 immediately while attacker supplies victim_real_dev
+    db.nonces.set("acct_atk_s01|s01_replay_nonce_123", {
+      scopeId: "acct_atk_s01",
+      nonce: "s01_replay_nonce_123",
+      createdAtMs: db.nowMs,
+    });
+    const gate8Res = await action(
+      new Request("https://edge.example/protected-action", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-atk", "user-agent": BROWSER_UA },
+        body: JSON.stringify({
+          resourceId: "res-s01",
+          timestamp: db.nowMs,
+          nonce: "s01_replay_nonce_123",
+          visitor_id: "victim_real_dev",
+        }),
+      }),
+      { remoteAddr: { hostname: "203.0.113.200" } },
+    );
+    expect(gate8Res.status).toBe(409);
+    expect(db.deviceFingerprints.get("victim_real_dev")?.risk_score).toBe(0);
+    expect(db.deviceFingerprints.get("attacker_real_dev")?.risk_score).toBe(25);
+
+    // Clear burst window so next request reaches Gate 10 (alt-account collision)
+    db.nowMs += 2500;
+    const gate10Res = await action(
+      new Request("https://edge.example/protected-action", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-atk", "user-agent": BROWSER_UA },
+        body: JSON.stringify({
+          resourceId: "res-s01",
+          timestamp: db.nowMs,
+          nonce: "s01_alt_nonce_123456",
+          visitor_id: "victim_real_dev",
+        }),
+      }),
+      { remoteAddr: { hostname: "203.0.113.200" } },
+    );
+    expect(gate10Res.status).toBe(403);
+    expect((await gate10Res.json()).error).toBe("suspicious_device");
+    expect(db.deviceFingerprints.get("victim_real_dev")?.risk_score).toBe(0);
+    expect(db.deviceFingerprints.get("attacker_real_dev")?.risk_score).toBe(60);
+
+    // 2. verify-session Path A (already stamped) & Path B (fresh user): victim_real_dev remains 0
+    const pathARes = await verify(
+      new Request("https://edge.example/verify-session", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-atk" },
+        body: JSON.stringify({ visitor_id: "victim_real_dev" }),
+      }),
+      { remoteAddr: { hostname: "203.0.113.201" } },
+    );
+    expect(pathARes.status).toBe(403);
+    expect(db.deviceFingerprints.get("victim_real_dev")?.risk_score).toBe(0);
+    expect(db.deviceFingerprints.get("attacker_real_dev")?.risk_score).toBe(95);
+
+    const pathBRes = await verify(
+      new Request("https://edge.example/verify-session", {
+        method: "POST",
+        headers: { origin: ORIGIN, authorization: "Bearer tok-atk-fresh" },
+        body: JSON.stringify({ visitor_id: "victim_real_dev" }),
+      }),
+      { remoteAddr: { hostname: "203.0.113.202" } },
+    );
+    expect(pathBRes.status).toBe(403);
+    expect(db.deviceFingerprints.get("victim_real_dev")?.risk_score).toBe(0);
+  });
+
+  test("S-02: atomic link_device_to_account_atomic closes TOCTOU race across concurrent accounts on verify-session", async () => {
+    const db = new MockSecurityDb(1_780_000_000_000);
+    const config = makeConfig();
+    const { verify } = makeHandlers(db, config);
+
+    db.registerUser("tok-race-a", {
+      id: "u-race-a",
+      identities: [{ provider: "github", provider_id: "acct_race_a" }],
+      app_metadata: {},
+    });
+    db.registerUser("tok-race-b", {
+      id: "u-race-b",
+      identities: [{ provider: "github", provider_id: "acct_race_b" }],
+      app_metadata: {},
+    });
+
+    // Fire concurrently so both requests pass checkDeviceIdentityGraph before either persists
+    const [resA, resB] = await Promise.all([
+      verify(
+        new Request("https://edge.example/verify-session", {
+          method: "POST",
+          headers: { origin: ORIGIN, authorization: "Bearer tok-race-a" },
+          body: JSON.stringify({ visitor_id: "raced_device_01" }),
+        }),
+        { remoteAddr: { hostname: "198.51.100.210" } },
+      ),
+      verify(
+        new Request("https://edge.example/verify-session", {
+          method: "POST",
+          headers: { origin: ORIGIN, authorization: "Bearer tok-race-b" },
+          body: JSON.stringify({ visitor_id: "raced_device_01" }),
+        }),
+        { remoteAddr: { hostname: "198.51.100.211" } },
+      ),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort();
+    expect(statuses).toEqual([200, 403]);
+
+    // Exactly ONE account owns raced_device_01; loser was neither linked nor stamped
+    const links = db.userFingerprints.filter((uf) => uf.visitor_id === "raced_device_01");
+    expect(links.length).toBe(1);
+    const directDeny = await db.rpc<Record<string, unknown>>("link_device_to_account_atomic", {
+      p_user_id: "u-race-c",
+      p_account_id: "acct_race_c",
+      p_visitor_id: "raced_device_01",
+    });
+    expect(directDeny.data?.allowed).toBe(false);
+    expect(db.deviceFingerprints.get("raced_device_01")?.risk_score).toBe(0);
   });
 });

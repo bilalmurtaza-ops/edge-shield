@@ -33,10 +33,9 @@ import {
   checkDeviceBanned,
   checkDeviceIdentityGraph,
   checkIpBanned,
-  incrementDeviceRiskScore,
-  incrementLinkedDevicesRiskScore,
   linkDeviceToAccount,
   logSecurityEvent,
+  penalizeOwnedOrLinkedDevice,
   rateLimitSafe,
 } from "../_shared/security-db.ts";
 import type {
@@ -268,18 +267,15 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
       return jsonResponse({ success: false, error: "service_unavailable" }, 503, corsHeaders);
     }
     if (!nonceResult.accepted) {
-      if (visitorId) {
-        await incrementDeviceRiskScore(deps.client, visitorId, 25);
-      } else {
-        await incrementLinkedDevicesRiskScore(
-          deps.client,
-          [
-            { column: "user_id", value: user.id },
-            { column: "account_id", value: accountId },
-          ],
-          25,
-        );
-      }
+      await penalizeOwnedOrLinkedDevice(deps.client, {
+        visitorId,
+        accountId,
+        linkedLookups: [
+          { column: "user_id", value: user.id },
+          { column: "account_id", value: accountId },
+        ],
+        delta: 25,
+      });
       await logSecurityEvent(deps.client, {
         source: SOURCE,
         eventType: "replay_detected",
@@ -459,9 +455,13 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
     }
 
     if (deviceGraph.suspicious) {
-      if (visitorId) {
-        await incrementDeviceRiskScore(deps.client, visitorId, 35);
-      }
+      await penalizeOwnedOrLinkedDevice(deps.client, {
+        visitorId,
+        accountId,
+        linkedLookups,
+        delta: 35,
+        ...(visitorId ? { knownLinkedAccountIds: deviceGraph.linkedAccountIds } : {}),
+      });
       await logSecurityEvent(deps.client, {
         source: SOURCE,
         eventType: "alt_account_detected",
@@ -492,11 +492,13 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
 
     const matchedVpn = vpnResults.find((r) => r.verdict.isVpn);
     if (matchedVpn) {
-      if (visitorId) {
-        await incrementDeviceRiskScore(deps.client, visitorId, 20);
-      } else {
-        await incrementLinkedDevicesRiskScore(deps.client, linkedLookups, 20);
-      }
+      await penalizeOwnedOrLinkedDevice(deps.client, {
+        visitorId,
+        accountId,
+        linkedLookups,
+        delta: 20,
+        ...(visitorId ? { knownLinkedAccountIds: deviceGraph.linkedAccountIds } : {}),
+      });
       await logSecurityEvent(deps.client, {
         source: SOURCE,
         eventType: "vpn_restricted",
@@ -512,10 +514,11 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
       );
     }
 
-    // 11. Fail-closed device & dual-stack fingerprint persistence before quota/receipt
+    // 11. Fail-closed atomic device & dual-stack fingerprint persistence before quota/receipt
     if (visitorId) {
+      let linkResult: Awaited<ReturnType<typeof linkDeviceToAccount>>;
       try {
-        await linkDeviceToAccount(deps.client, {
+        linkResult = await linkDeviceToAccount(deps.client, {
           userId: user.id,
           accountId,
           visitorId,
@@ -534,6 +537,30 @@ export function createProtectedActionHandler(deps: ProtectedActionDeps) {
           accountId,
         });
         return jsonResponse({ success: false, error: "service_unavailable" }, 503, corsHeaders);
+      }
+
+      if (!linkResult.allowed) {
+        await penalizeOwnedOrLinkedDevice(deps.client, {
+          visitorId,
+          accountId,
+          linkedLookups,
+          delta: 35,
+          knownLinkedAccountIds: linkResult.linkedAccountIds,
+        });
+        await logSecurityEvent(deps.client, {
+          source: SOURCE,
+          eventType: "alt_account_detected",
+          ip: clientIp,
+          visitorId,
+          accountId,
+          reason: linkResult.reason,
+          metadata: { linked_accounts: linkResult.linkedAccountIds },
+        });
+        return jsonResponse(
+          { success: false, error: "suspicious_device", message: "Access denied due to security policy." },
+          403,
+          corsHeaders,
+        );
       }
     }
 

@@ -338,6 +338,80 @@ export async function checkAnyLinkedDeviceSuspicious(
   }
 }
 
+export async function penalizeOwnedOrLinkedDevice(
+  client: DbClientLike,
+  params: {
+    visitorId: string | null | undefined;
+    accountId: string;
+    linkedLookups: LinkedLookup | LinkedLookup[];
+    delta: number;
+    maxScore?: number;
+    knownLinkedAccountIds?: string[];
+  },
+): Promise<void> {
+  if (params.delta <= 0) return;
+
+  const visitorId = params.visitorId;
+  if (!visitorId || !isValidVisitorId(visitorId)) {
+    await incrementLinkedDevicesRiskScore(
+      client,
+      params.linkedLookups,
+      params.delta,
+      params.maxScore ?? 100,
+    );
+    return;
+  }
+
+  let linkedAccountIds = params.knownLinkedAccountIds;
+  if (linkedAccountIds === undefined) {
+    try {
+      const { data, error } = await client
+        .from("user_fingerprints")
+        .select("account_id")
+        .eq("visitor_id", visitorId);
+
+      if (error) {
+        // Fail safe on lookup error: never increment an unverified visitor_id.
+        await incrementLinkedDevicesRiskScore(
+          client,
+          params.linkedLookups,
+          params.delta,
+          params.maxScore ?? 100,
+        );
+        return;
+      }
+
+      const rows = Array.isArray(data)
+        ? (data as Array<{ account_id?: string | null }>)
+        : [];
+      linkedAccountIds = Array.from(
+        new Set(rows.map((r) => r.account_id).filter((v): v is string => Boolean(v))),
+      );
+    } catch {
+      await incrementLinkedDevicesRiskScore(
+        client,
+        params.linkedLookups,
+        params.delta,
+        params.maxScore ?? 100,
+      );
+      return;
+    }
+  }
+
+  // Never poison another user's linked visitor_id when an attacker replays it.
+  if (linkedAccountIds.length > 0 && !linkedAccountIds.includes(params.accountId)) {
+    await incrementLinkedDevicesRiskScore(
+      client,
+      params.linkedLookups,
+      params.delta,
+      params.maxScore ?? 100,
+    );
+    return;
+  }
+
+  await incrementDeviceRiskScore(client, visitorId, params.delta, params.maxScore ?? 100);
+}
+
 export async function incrementLinkedDevicesRiskScore(
   client: DbClientLike,
   lookups: LinkedLookup | LinkedLookup[],
@@ -449,22 +523,22 @@ export async function checkDeviceIdentityGraph(
       return { suspicious: false, reason: null, linkedAccountIds: [], available: false };
     }
 
-    const deviceData = deviceResult.data as { risk_score?: number } | null;
-    if (deviceData && typeof deviceData.risk_score === "number" && deviceData.risk_score >= riskThreshold) {
-      return {
-        suspicious: true,
-        reason: `Elevated device risk score (${deviceData.risk_score})`,
-        linkedAccountIds: [],
-        available: true,
-      };
-    }
-
     const rows = Array.isArray(linksResult.data)
       ? (linksResult.data as Array<{ account_id?: string | null }>)
       : [];
     const linkedAccountIds = Array.from(
       new Set(rows.map((r) => r.account_id).filter((v): v is string => Boolean(v))),
     );
+
+    const deviceData = deviceResult.data as { risk_score?: number } | null;
+    if (deviceData && typeof deviceData.risk_score === "number" && deviceData.risk_score >= riskThreshold) {
+      return {
+        suspicious: true,
+        reason: `Elevated device risk score (${deviceData.risk_score})`,
+        linkedAccountIds,
+        available: true,
+      };
+    }
 
     if (linkedAccountIds.length > 0 && !linkedAccountIds.includes(currentAccountId)) {
       return {
@@ -529,6 +603,12 @@ export async function checkIpAccountGraph(
   }
 }
 
+export interface LinkDeviceResult {
+  allowed: boolean;
+  reason: string | null;
+  linkedAccountIds: string[];
+}
+
 export async function linkDeviceToAccount(
   client: DbClientLike,
   params: {
@@ -539,36 +619,38 @@ export async function linkDeviceToAccount(
     ipv6Address: string | null;
     claimedAltIp: string | null;
     nowIso?: string;
+    riskThreshold?: number;
   },
-): Promise<void> {
+): Promise<LinkDeviceResult> {
   const nowIso = params.nowIso ?? new Date().toISOString();
 
-  const { error: deviceError } = await client
-    .from("device_fingerprints")
-    .upsert({ visitor_id: params.visitorId, last_seen: nowIso }, { onConflict: "visitor_id" });
+  const { data, error } = await client.rpc<Record<string, unknown>>(
+    "link_device_to_account_atomic",
+    {
+      p_user_id: params.userId,
+      p_account_id: params.accountId,
+      p_visitor_id: params.visitorId,
+      p_ipv4: params.ipv4Address,
+      p_ipv6: params.ipv6Address,
+      p_claimed_alt_ip: params.claimedAltIp,
+      p_now: nowIso,
+      p_risk_threshold: params.riskThreshold ?? 50,
+    },
+  );
 
-  if (deviceError) {
-    throw new Error(`device_fingerprints upsert failed: ${deviceError.message}`);
+  if (error || !data || typeof data !== "object") {
+    throw new Error(
+      `link_device_to_account_atomic failed: ${error?.message ?? "invalid response"}`,
+    );
   }
 
-  const payload: Record<string, unknown> = {
-    user_id: params.userId,
-    account_id: params.accountId,
-    visitor_id: params.visitorId,
-    linked_at: nowIso,
+  return {
+    allowed: data.allowed === true,
+    reason: typeof data.reason === "string" ? data.reason : null,
+    linkedAccountIds: Array.isArray(data.linked_account_ids)
+      ? (data.linked_account_ids as string[])
+      : [],
   };
-
-  if (params.ipv4Address) payload.ipv4_address = params.ipv4Address;
-  if (params.ipv6Address) payload.ipv6_address = params.ipv6Address;
-  if (params.claimedAltIp) payload.claimed_alt_ip = params.claimedAltIp;
-
-  const { error: linkError } = await client
-    .from("user_fingerprints")
-    .upsert(payload, { onConflict: "user_id,visitor_id" });
-
-  if (linkError) {
-    throw new Error(`user_fingerprints upsert failed: ${linkError.message}`);
-  }
 }
 
 export async function logSecurityEvent(

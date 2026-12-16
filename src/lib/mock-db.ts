@@ -805,6 +805,116 @@ export class MockSecurityDb implements DbClientLike {
         return { data: true as T, error: null };
       }
 
+      case "link_device_to_account_atomic": {
+        if (
+          this.faultInjections.has("user_fingerprints.upsert") ||
+          this.faultInjections.has("device_fingerprints.upsert")
+        ) {
+          return { data: null, error: { message: "Injected fault on user_fingerprints.upsert" } };
+        }
+
+        const userId = typeof args.p_user_id === "string" ? args.p_user_id : "";
+        const accountId = typeof args.p_account_id === "string" ? args.p_account_id : "";
+        const visitorId = typeof args.p_visitor_id === "string" ? args.p_visitor_id : "";
+        const ipv4 = typeof args.p_ipv4 === "string" && args.p_ipv4.trim() ? args.p_ipv4 : null;
+        const ipv6 = typeof args.p_ipv6 === "string" && args.p_ipv6.trim() ? args.p_ipv6 : null;
+        const claimedAltIp =
+          typeof args.p_claimed_alt_ip === "string" && args.p_claimed_alt_ip.trim()
+            ? args.p_claimed_alt_ip
+            : null;
+        const nowIso =
+          typeof args.p_now === "string" && args.p_now.trim()
+            ? args.p_now
+            : new Date(this.nowMs).toISOString();
+        const threshold = Math.max(1, Number(args.p_risk_threshold ?? 50));
+
+        if (!userId.trim() || !accountId.trim() || !visitorId.trim()) {
+          return {
+            data: {
+              allowed: false,
+              reason: "Invalid device link arguments.",
+              linked_account_ids: [],
+            } as T,
+            error: null,
+          };
+        }
+
+        const linkedAccounts = Array.from(
+          new Set(
+            this.userFingerprints
+              .filter((r) => r.visitor_id === visitorId)
+              .map((r) => r.account_id)
+              .filter(Boolean),
+          ),
+        );
+
+        const existingDevice = this.deviceFingerprints.get(visitorId);
+        const riskScore = existingDevice?.risk_score ?? 0;
+        if (riskScore >= threshold) {
+          return {
+            data: {
+              allowed: false,
+              reason: `Elevated device risk score (${riskScore})`,
+              linked_account_ids: linkedAccounts,
+            } as T,
+            error: null,
+          };
+        }
+
+        if (linkedAccounts.length > 0 && !linkedAccounts.includes(accountId)) {
+          return {
+            data: {
+              allowed: false,
+              reason: "Multi-account detected: device already bound to another account.",
+              linked_account_ids: linkedAccounts,
+            } as T,
+            error: null,
+          };
+        }
+
+        if (existingDevice) {
+          existingDevice.last_seen = nowIso;
+        } else {
+          this.deviceFingerprints.set(visitorId, {
+            visitor_id: visitorId,
+            risk_score: 0,
+            risk_updated_at: nowIso,
+            last_seen: nowIso,
+            created_at: nowIso,
+          });
+        }
+
+        const existingLink = this.userFingerprints.find(
+          (r) => r.user_id === userId && r.visitor_id === visitorId,
+        );
+        if (existingLink) {
+          existingLink.account_id = accountId;
+          if (ipv4) existingLink.ipv4_address = ipv4;
+          if (ipv6) existingLink.ipv6_address = ipv6;
+          if (claimedAltIp) existingLink.claimed_alt_ip = claimedAltIp;
+          existingLink.linked_at = nowIso;
+        } else {
+          this.userFingerprints.push({
+            user_id: userId,
+            account_id: accountId,
+            visitor_id: visitorId,
+            ipv4_address: ipv4,
+            ipv6_address: ipv6,
+            claimed_alt_ip: claimedAltIp,
+            linked_at: nowIso,
+          });
+        }
+
+        return {
+          data: {
+            allowed: true,
+            reason: null,
+            linked_account_ids: [accountId],
+          } as T,
+          error: null,
+        };
+      }
+
       default:
         return { data: null, error: { message: `Unknown RPC: ${fn}` } };
     }
